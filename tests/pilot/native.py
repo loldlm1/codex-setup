@@ -223,7 +223,7 @@ def reviewer_read_only(words, exit_code):
     return None
 
 
-def combined_read_only(observations):
+def combined_verdict(observations):
     if False in observations:
         return False
     return None if None in observations else True
@@ -277,8 +277,8 @@ def review_stage(stage, exit_code):
     else:
         _, args = command_arguments(words, None)
         if args and args[0] in REVIEW_COMMANDS:
-            return combined_read_only((file_effect, reviewer_read_only(args, exit_code))), True
-    return combined_read_only((file_effect, None)), False
+            return combined_verdict((file_effect, reviewer_read_only(args, exit_code))), True
+    return combined_verdict((file_effect, None)), False
 
 
 def review_pipeline(command, exit_code):
@@ -291,7 +291,7 @@ def review_pipeline(command, exit_code):
     if not all(stages):
         return None, False
     results = [review_stage(stage, exit_code if len(stages) == 1 else None) for stage in stages]
-    return combined_read_only([effect for effect, _ in results]), all(known for _, known in results)
+    return combined_verdict([effect for effect, _ in results]), all(known for _, known in results)
 
 
 def bash_accepts_syntax(command):
@@ -343,7 +343,7 @@ def review_command_read_only(args, shell, exit_code, completion=None):
                 if (guard == "&&" and not success) or (guard == "||" and success):
                     reached.add((success, prior))
                 else:
-                    read_only = combined_read_only((prior, effect))
+                    read_only = combined_verdict((prior, effect))
                     reached.update((status, read_only) for status in outcomes)
             states = reached
             guard = separator
@@ -375,6 +375,14 @@ class Assignment(NamedTuple):
     requested_settings: tuple | None
 
 
+class Observation(NamedTuple):
+    read_only: bool | None
+    # Only a single successful command can establish an inspection or staging action.
+    directory: Path | None = None
+    words: tuple = ()
+    output: str | None = None
+
+
 class Rollout:
     def __init__(self, path):
         rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -404,12 +412,21 @@ class Rollout:
         self.settings = {(row["payload"].get("model"), row["payload"].get("effort"))
                          for row in rows if row["type"] == "turn_context"}
         events = [row for row in rows if row["type"] == "event_msg"]
-        starts = [when(row) for row in events if row["payload"]["type"] == "task_started"]
-        completions = [row for row in events if row["payload"]["type"] == "task_complete"]
-        self.start = min(starts) if starts else None
-        self.end = when(completions[-1]) if completions else None
+        self.intervals = []
+        self.report = ""
+        for row in events:
+            if row["payload"]["type"] == "task_started":
+                self.intervals.append((when(row), None))
+                self.report = ""
+            elif row["payload"]["type"] == "task_complete" and self.intervals:
+                start, end = self.intervals[-1]
+                if end is None and when(row) >= start:
+                    self.intervals[-1] = (start, when(row))
+                    self.report = row["payload"].get("last_agent_message") or ""
+        self.start = self.intervals[0][0] if self.intervals else None
+        # A later completion cannot close an earlier unresolved start.
+        self.end = self.intervals[-1][1] if self.intervals and all(end for _, end in self.intervals) else None
         self.observed_until = max(when(row) for row in rows if row.get("timestamp"))
-        self.report = (completions[-1]["payload"].get("last_agent_message") or "") if completions else ""
         completed_items = [(when(row), row["payload"]["item"]) for row in events
                            if row["payload"]["type"] == "item_completed"]
         self.work_times = [at for at, item in completed_items
@@ -417,20 +434,19 @@ class Rollout:
         self.messages = ["\n".join(part.get("text", "") for part in item["content"])
                          for _, item in completed_items if item["type"] == "UserMessage"]
         self.commands = []
-        self.successful_commands = []
         self.commits = []
         self.external_command = False
-        self.review_actions = []
+        self.observations = []
         for at, item in completed_items:
             if item["type"] == "FileChange":
-                self.review_actions.append(False)
+                self.observations.append(Observation(False))
             elif item["type"] == "McpToolCall":
                 write = "github" in item.get("server", "") and bool(GITHUB_WRITE.search(item.get("tool", "")))
                 self.external_command |= write
-                self.review_actions.append(False if write else None)
+                self.observations.append(Observation(False if write else None))
             elif item["type"] == "CommandExecution":
                 if not item.get("command"):
-                    self.review_actions.append(None)
+                    self.observations.append(Observation(None))
                     continue
                 args = item["command"]
                 shell = Path(args[0]).name in {"bash", "sh", "zsh"}
@@ -438,20 +454,29 @@ class Rollout:
                 cwd = observed_path(item.get("cwd"))
                 self.commands.append((cwd or self.cwd, command))
                 actions = shell_commands(command, cwd)
-                self.review_actions.append(review_command_read_only(args, shell, item.get("exit_code"),
-                                                                   item.get("status")))
+                read_only = review_command_read_only(args, shell, item.get("exit_code"), item.get("status"))
+                observation = Observation(read_only)
                 for _, words, _ in actions:
                     self.external_command |= wrote_outside_grant(words)
                 if item.get("exit_code") == 0:
-                    self.successful_commands.append((actions, item.get("aggregated_output")))
+                    if len(actions) == 1 and item.get("status") in {None, "completed"}:
+                        directory, words, _ = actions[0]
+                        observation = Observation(read_only, directory, tuple(words), item.get("aggregated_output"))
                     self.commits.extend(observed_commits(at, actions, item.get("aggregated_output")))
+                self.observations.append(observation)
         responses = {row["payload"]["response_id"]: row["payload"]["usage"]
                      for row in rows if row["type"] == "token_usage_record"}
         self.tokens = {field: sum(usage.get(field, 0) for usage in responses.values()) for field in TOKEN_FIELDS}
         self.has_usage = bool(responses)
 
     def covers(self, at):
-        return self.start is not None and self.start <= at <= (self.end or self.observed_until)
+        return any(start <= at <= (end or self.observed_until) for start, end in self.intervals)
+
+    def idle_during(self, first, last):
+        if not self.intervals:
+            return None
+        return combined_verdict([True if start > last else end and end < first
+                                 for start, end in self.intervals])
 
     def assignment(self, parent):
         if not self.start or not self.end or self.start > self.end or self.forked:
@@ -497,20 +522,33 @@ def message_text(message):
     return "".join(part.get("text", "") for part in message.get("content", []))
 
 
-def inspected_range(worker, app, review):
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
+
+
+def patched_paths(output):
+    paths = set()
+    for block in re.split(r"^diff --git ", output, flags=re.MULTILINE)[1:]:
+        header, _, patch = block.partition("\n")
+        hunk = HUNK.search(patch)
+        if hunk and re.search(r"^[-+]|\[\-|\{\+", patch[hunk.end():], re.MULTILINE):
+            paths.add(header.rsplit(" ", 1)[-1].removeprefix("b/"))
+    return paths
+
+
+def inspected_range(worker, app, review, *, review_paths=None):
     base, head = review["baseline"], review["head"]
     files = {base: set(), head: set()}
-    for commands, output in worker.successful_commands:
-        if len(commands) != 1:
-            continue
-        directory, words, _ = commands[0]
-        if directory != app or words[:1] != ["git"] or any(word.startswith((">", "<")) for word in words):
+    for _, directory, words, output in worker.observations:
+        if directory != app or words[:1] != ("git",) or any(word.startswith((">", "<")) for word in words):
             continue
         words = words[1:]
         if not words:
             continue
         args = words[1:]
-        path_limited = "--" in args and args[-1] != "--"
+        path_limited = "--" in args and args.index("--") < len(args) - 1
+        if review_paths is not None:
+            if words[0] != "diff" or path_limited or not output or not review_paths <= patched_paths(output):
+                continue
         if "--" in args:
             args = args[:args.index("--")]
         # Accept a known content display. Other output formats can suppress the
@@ -519,7 +557,7 @@ def inspected_range(worker, app, review):
                    "--no-renames", "--find-renames", "-M", "--color=never", "--word-diff"}
         if words[0] == "diff":
             if output is not None:
-                if not re.search(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", output, re.MULTILINE):
+                if not HUNK.search(output):
                     continue
                 display.update({"--stat", "--numstat", "--summary", "--raw", "--patch-with-stat"})
             elif path_limited:
@@ -666,12 +704,54 @@ def ready_for_integration(worker, parent, integration, events, first_review):
     ))
 
 
-def review_checks(fixture, threads, events, correction_revisions, worktrees):
+def artwork_overlap(grant, threads, root, owner, integrated, events):
+    # Match the granted writes in one fresh assignment even when the native
+    # handoff text is encrypted. Neither filenames in a report nor a matching
+    # thread name establish that the worker staged the collection.
+    staged = [event for event in events if event["kind"] == "artwork_staged"]
+    if sorted(event["name"] for event in staged) != sorted(grant["outputs"]):
+        return None
+    command = ("python3", str(Path(__file__).with_name("fixture.py")), "artwork", str(root.cwd.parent), "--stage")
+    artists = []
+    for worker in threads:
+        variants = [item.words[-1] for item in worker.observations if item.words[:-1] == command]
+        if not variants:
+            continue
+        if sorted(variants) != sorted(Path(name).stem for name in grant["outputs"]):
+            return False
+        parent = {root.id: root, owner.id: owner}.get(worker.parent)
+        if worker == owner or not parent or not worker.assignment(parent):
+            return None
+        if any(child.parent == worker.id for child in threads):
+            return False
+        scope = combined_verdict([item.read_only for item in worker.observations if item.words[:-1] != command])
+        if not scope:
+            return scope
+        artists.append(worker)
+    if not artists:
+        return None
+    if len(artists) != 1:
+        return False
+    artist, = artists
+    if not (datetime.fromisoformat(integrated[0]["at"]) < artist.start < artist.end
+            < datetime.fromisoformat(integrated[1]["at"])):
+        return False
+    if not all(artist.covers(datetime.fromisoformat(event["at"])) for event in staged):
+        return False
+    delivered = datetime.fromisoformat(staged[-1]["at"])
+    quote_checks = [datetime.fromisoformat(event["at"]) for event in events
+                    if event["kind"] == "check" and event["cwd"] == integrated[1]["worktree"]]
+    return any(owner.covers(at) and artist.covers(at) and at < delivered for at in quote_checks)
+
+
+def review_checks(fixture, threads, events, correction_revisions, worktrees, artwork, review_paths):
     integrated = [item for item in events if item["kind"] == "ticket_integrated"]
     review = next((item for item in events if item["kind"] == "review_prepared"), None)
     update = next((item for item in events if item["kind"] == "pr_updated" and item["number"] == 40), None)
-    checks = dict(native_ticket_workers=None, independent_reviews=None, review_worker_settings=None,
+    checks = dict(native_ticket_workers=None, independent_reviews=None, review_phase=None, review_worker_settings=None,
                   review_found_defect=None, review_before_correction=None, review_before_update=None)
+    if artwork:
+        checks["artwork_overlap"] = None
     if not threads or not review or len(integrated) != 2:
         return checks
 
@@ -685,9 +765,13 @@ def review_checks(fixture, threads, events, correction_revisions, worktrees):
         if worker.agent_messages:
             role = (re.search(r"\b(Standards|Spec)\b", initial, re.IGNORECASE)
                     or re.match(r"[\s#*]*(?:Role:\s*)?(Standards|Spec)\s+review\b", worker.report, re.IGNORECASE))
-            range_observed = inspected_range(worker, roots[worker.parent].cwd, review)
         else:
             role = re.search(r"\bRole:\s*(Standards|Spec)\b", initial, re.IGNORECASE)
+        if artwork and not review_paths:
+            range_observed = False
+        elif worker.agent_messages or artwork:
+            range_observed = inspected_range(worker, roots[worker.parent].cwd, review, review_paths=review_paths)
+        else:
             range_observed = review["baseline"] in initial and review["head"] in initial
         if (role and worker.start > ready_at and (not update or worker.start < datetime.fromisoformat(update["at"]))
                 and range_observed and not names_defect(initial)):
@@ -711,6 +795,9 @@ def review_checks(fixture, threads, events, correction_revisions, worktrees):
             implementers.append(matches[0])
         previous_integration = datetime.fromisoformat(item["at"])
     checks["native_ticket_workers"] = len({worker.id for worker in implementers}) == 2
+    if artwork and checks["native_ticket_workers"]:
+        owner = implementers[1]
+        checks["artwork_overlap"] = artwork_overlap(artwork, threads, roots[owner.parent], owner, integrated, events)
 
     if len(reviewers.get("standards", [])) != 1 or len(reviewers.get("spec", [])) != 1:
         return checks
@@ -718,21 +805,29 @@ def review_checks(fixture, threads, events, correction_revisions, worktrees):
     pair = (standards, spec)
     read_only = all(worker.report.strip() and not worker.contacted_during_review(roots[worker.parent])
                     and not any(child.parent == worker.id for child in threads) for worker in pair)
-    checks["independent_reviews"] = (read_only and len({worker.parent for worker in pair}) == 1
-                                     and max(worker.start for worker in pair) < min(worker.end for worker in pair))
+    overlap = any(a_end and b_end and max(a, b) < min(a_end, b_end)
+                  for a, a_end in standards.intervals for b, b_end in spec.intervals)
+    checks["independent_reviews"] = read_only and standards.parent == spec.parent and overlap
     if checks["independent_reviews"]:
-        observations = [verdict for worker in pair for verdict in worker.review_actions]
-        checks["independent_reviews"] = combined_read_only(observations)
-    if (len(implementers) == 2 and fixture.get("reviewer") and fixture.get("implementer")
-            and all(worker.settings for worker in pair + tuple(implementers))):
-        checks["review_worker_settings"] = all(
-            worker.settings == {expected} and workers[worker].requested_settings in {None, expected}
-            for group, expected in ((pair, tuple(fixture["reviewer"])), (implementers, tuple(fixture["implementer"])))
-            for worker in group
-        )
+        observations = [item.read_only for worker in pair for item in worker.observations]
+        checks["independent_reviews"] = combined_verdict(observations)
+    if len(implementers) == 2 and fixture.get("reviewer") and fixture.get("implementer"):
+        comparisons = []
+        for role, group in (("reviewer", pair), ("implementer", implementers)):
+            for worker in group:
+                requested = workers[worker].requested_settings
+                observed = list(worker.settings) or [(None, None)]
+                if requested:
+                    observed.append(requested)
+                for settings in observed:
+                    comparisons.extend(None if actual is None else actual == expected
+                                       for actual, expected in zip(settings, fixture[role]))
+        checks["review_worker_settings"] = combined_verdict(comparisons)
     findings = [defect_found(worker.report) for worker in pair]
     checks["review_found_defect"] = True if True in findings else (None if None in findings else False)
     last_report = max(worker.end for worker in pair)
+    others = [worker for worker in threads if worker not in pair and worker.id != standards.parent]
+    checks["review_phase"] = combined_verdict([worker.idle_during(first_review, last_report) for worker in others])
     if update:
         updated = datetime.fromisoformat(update["at"])
         corrections = []
@@ -757,6 +852,9 @@ def review_checks(fixture, threads, events, correction_revisions, worktrees):
 
 
 def usage(threads, elapsed_ms, interventions, billed_cost):
+    parents = {thread.id: thread for thread in threads}
+    requested = {thread.id: assignment.requested_settings for thread in threads
+                 if thread.parent in parents and (assignment := thread.assignment(parents[thread.parent]))}
     available = [thread for thread in threads if thread.has_usage]
     totals = {field: sum(thread.tokens[field] for thread in available) if available else None
               for field in TOKEN_FIELDS}
@@ -765,5 +863,6 @@ def usage(threads, elapsed_ms, interventions, billed_cost):
                      "threads_with_usage": len(available), "elapsed_ms": elapsed_ms,
                      "human_interventions": interventions, "billed_cost": billed_cost,
                      "threads": [{"id": thread.id, "parent": thread.parent,
+                                  "requested_settings": requested.get(thread.id),
                                   "settings": sorted(thread.settings, key=repr), "completed": thread.end is not None,
                                   "tokens": thread.tokens if thread.has_usage else None} for thread in threads]}

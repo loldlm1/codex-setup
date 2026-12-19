@@ -10,6 +10,8 @@ The source checkout carries the canonical setup version, compatibility rules, an
 
 On Ubuntu 26.04 LTS x86-64, install Git, Python 3.11 or later, the [GitHub CLI](https://cli.github.com/) and the official standalone [Codex CLI](https://developers.openai.com/codex/cli/). Start in a reviewed Git checkout outside Codex Home. Installation needs network access to GitHub for Matt’s plugin and RTK. Before applying changes, close Codex clients, editors and all other writers to the selected home and checkout. A process holding an open file can still write after setup’s final check.
 
+**Before upgrading, check any existing `$CODEX_HOME/.private/images.env`.** A file containing only a nonempty `OPENAI_API_KEY` now authorizes unlimited paid image requests for tasks and Stories without further prompts. Each explicit setting still wins, including earlier `none` and `0` defaults that disable spending. To require approval for each task or Story, set `IMAGE_SPENDING_AUTHORIZATION=manual` in the [private image settings](#private-image-settings).
+
 ```bash
 python3 setup.py --check
 python3 setup.py --dry-run
@@ -29,13 +31,17 @@ approval_policy = "on-request"
 
 On a trusted machine, use `--trusted-machine` or opt in during guided setup to give a fresh home full filesystem access without approval prompts. A home with prior contents or uncertain freshness keeps its existing permission and model choices, including absent keys.
 
-You can upgrade directly from 1.0.0. For an existing separate installation, run the commands above from the reviewed 2.0.0 checkout. For a legacy installation where Codex Home is itself the checkout, review and fast-forward it there before running setup. Review [the migration procedure](#migrate-a-co-located-checkout) when moving this checkout outside Codex Home.
+You can upgrade directly from 1.0.0 or 2.0.0. For an existing separate installation, run the commands above from the reviewed 2.1.0 checkout. For a legacy installation where Codex Home is itself the checkout, review and fast-forward it there before running setup. Review [the migration procedure](#migrate-a-co-located-checkout) when moving this checkout outside Codex Home.
 
 When run from a separate checkout, setup installs the shared instructions, merges local guidance against its last installed version, and reports overlapping edits with the paths to reconcile. A locally deleted file stays absent. If upstream also changed it, setup reports the paths to restore it or accept its deletion. When upstream retires an installed guide, setup removes an unchanged copy. If you edited the retired guide, move your local copy to a private location and retry. If guidance changes during setup, close the editor, reconcile the reported paths and retry.
 
 In both layouts, setup verifies Matt's marketplace checkout and installed plugin files against the reviewed revision. It uses the [reviewed tool pins](installer/pins.py) to verify the RTK OSS archive and executable before installing into `~/.local/bin`. Setup reuses an exact copy of the current executable and upgrades a recognized previous release in that user bin, saving the previous executable under `.codex-setup/previous-rtk/`. If setup reports a conflict, reconcile the executable on your PATH before retrying. Update a shared or system RTK through its original installation channel. Setup generates the hook using RTK's native Codex initializer and preserves custom handlers and existing native trust settings.
 
 Sign in with `codex login` when you are ready to use Codex. In a fresh session in each client you use, review the RTK command through native `/hooks` before enabling it. Check that Codex loads the installed instructions and that Matt appears in `/plugins`. Use `rtk bypass git status --short` when you need exact Git output.
+
+Setup supplies six as the native per-session thread default when neither `agents.max_concurrent_threads_per_session` nor its older spelling `agents.max_threads` is set. It preserves an operator's value under either spelling. For a Story, root sizes the team against the tightest applicable limits, with at most three simultaneous implementers. Verify any native concurrency you plan to rely on in the intended client. [Capacity and dispatch](workflow/execute.md#helper-grants-and-review-phases)
+
+Start keyless and configure only the integrations you need. [Optional tool credentials](#private-tool-credentials) and [private image settings](#private-image-settings) have separate opt-in previews. Use `--status` to check the applied release and local configuration.
 
 ### Inspect the applied release
 
@@ -77,6 +83,8 @@ Setup replaces a native MCP entry that points to the former home's Graphify laun
 Close all writers, including editors and Git clients, before updating or rolling back. Setup keeps private recovery records in `.codex-setup/` under the selected home. Each change records the previous release, affected guidance and baselines, recognized settings, RTK hook changes, launcher changes and owned tool upgrades. It stores only the changed portions of guidance. Keep this directory private and retain the chain while any installation depends on it. If setup cannot safely record prior options, reconcile those settings first.
 
 Check `python3 setup.py --status`. After an interruption, retry the same setup command from the reviewed checkout. Use the same options and tool locations. A fresh setup can resume its permission choices while only setup files and unchanged guidance are present. If you edit a guide or add other files, setup preserves the home's permission settings, including absent keys. If a configuration file appears as Codex starts, review it and retry setup.
+
+Setup recovery, rollback and removal preserve the operator-managed `.env` and `.private/images.env`, including existing links and their targets. Keep those files at their managed destinations. Use the installer's reported paths to resolve a broken link or conflicting change privately before retrying.
 
 During installation, rollback and uninstall, setup temporarily moves each guide it replaces or removes into the private `.codex-setup/displaced-guidance/` directory. A retry checks the saved files against the pending update. If two saves collide, keep both the reported file and the displaced copy in separate private locations. Reconcile the guide before retrying. An older installer may have recorded only an interruption marker. In that case, keep its pending files and retry setup because the marker alone cannot support rollback.
 
@@ -145,9 +153,74 @@ After an extraction failure, correct the reported problem and rerun preparation.
 
 The writer and read-only helpers can query `graphify-out/graph.json` through the registered MCP with `project_path` set to the absolute worktree root. If MCP discovery preceded the first installation, read-only helpers can use direct inspection until a fresh session connects the registered server. The writer can put the selected Graphify bin on PATH and query immediately with `GRAPHIFY_NO_AUTO_REFRESH=1 graphify path "From" "To" --graph /absolute/worktree/graphify-out/graph.json`. This CLI query updates Graphify’s local query timestamp. The global default graph path must remain absent. Verify consequential answers against source.
 
+## Private tool credentials
+
+Ordinary setup is keyless. If you want an optional credential for a shared tool, preview and select the missing private file explicitly, or answer yes to the extra private-file question in `--configure`.
+
+Optional private-file creation for tools and images needs Linux `O_TMPFILE` support on the destination filesystem and access to `/proc/self/fd`. Setup publishes the complete example only if the destination is still absent. If the host lacks support, run ordinary setup and use a private editor to create only the missing file from its example. Use an owner-only directory (`0700`) and file (`0600`) before adding credentials. Preserve existing files and links.
+
+```bash
+python3 setup.py --dry-run --create-private tools
+python3 setup.py --create-private tools
+python3 setup.py --status
+```
+
+This creates `$CODEX_HOME/.env` (default `~/.codex/.env`) with mode `0600` if absent, using the installed [general environment example](workflow/templates/.env.example). Fill only the entries you need in the private file with a local editor. Setup keeps an existing file or symbolic link and its target byte for byte. Add missing entries at the existing managed destination yourself. Reconcile broken links or non-regular destinations locally before retrying. Repeated setup, rollback and uninstall preserve this operator-managed file. Keep its values out of Git, portable configuration, shared backups and screenshots. Treat the example as public guidance and do not enter values there.
+
+| Optional variable | Consumer and when needed | Verify |
+| --- | --- | --- |
+| `CONTEXT7_API_KEY` | Hosted Context7 MCP. Optional for authenticated access or higher limits. | Check `--status`, then make a documentation lookup in each intended client after restarting it. |
+
+For authenticated Context7 access, set `CONTEXT7_API_KEY` in the private `.env` or supply it through your usual private environment manager. Codex CLI loads its selected home's `.env` at startup. For each client, make the variable available to its native process and set the environment **name** in the existing hosted server entry in `config.toml`:
+
+```toml
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+bearer_token_env_var = "CONTEXT7_API_KEY"
+```
+
+Keep custom server URLs, unrelated settings and working authentication choices. Only add the bearer-token reference when using the official endpoint and an API key. Anonymous access and native OAuth do not need that reference. [Codex environment loading](https://github.com/openai/codex/blob/main/codex-rs/arg0/src/lib.rs) · [Context7 authentication](https://context7.com/guides/codex-mcp-setup)
+
+Status reports absent optional settings as `missing`, a recognized populated source as `configured`, and a literal file entry with owner-only permissions as `locally checked`. It will report richer environment files, invalid or ambiguous assignments and inaccessible targets as `unchecked`. Use your existing private editor or environment manager for these cases. Status does not contact the service or print values. Operational access is established by the actual lookup in the intended CLI or Desktop session. A missing optional service affects only work that needs it.
+
+Codex uses native `codex login` or Desktop sign-in, and GitHub CLI uses its own `gh auth login` and `gh auth status`. Setup needs neither sign-in for installation. Graphify's shared preparation uses local code-only extraction and requires no provider key. Chrome DevTools MCP, RTK and Matt's plugin do not require provider keys for this setup. Keep authentication for specialist tools in their consuming projects. The general `.env` is visible to the native Codex process. Use provider image credentials through the separate [image workflow](workflow/image-generation.md).
+
+## Private image settings
+
+**Adding `OPENAI_API_KEY` to `$CODEX_HOME/.private/images.env` authorizes paid image requests by default.** Authorization persists across sessions for both tasks and Stories with no total spending cap. Set any restrictions before entering the key. An empty or missing key disables paid use. Native sign-in, shell variables and credentials in the general `.env` cannot enable it.
+
+Native image generation works without a separate API key where the client supports it. From the reviewed setup checkout, select the same Codex Home as the client and preview or create the optional [image example](workflow/templates/images.env.example).
+
+```bash
+python3 setup.py --dry-run --create-private images
+python3 setup.py --create-private images
+python3 setup.py --status
+python3 setup.py --image-preferences
+```
+
+You can repeat `--create-private` with `tools` or answer the two questions separately in `--configure`. Creation uses `$CODEX_HOME/.private/images.env` (default `~/.codex/.private/images.env`), directory mode `0700` and file mode `0600`. Keep that directory outside shared backups. Edit only the private file or its existing managed target. Use one literal assignment per name, adding missing entries from the example. Keep the directory, target and its parent owner-only. Reconcile broken links locally. Setup preserves existing files and links and never creates through a linked directory.
+
+`--status` reports the local spending policy without revealing the key or numeric ceiling or contacting the API. `--image-preferences` prints validated preferences for the root orchestrator to use privately. A nonempty private key supplies each missing billing default below. Without one, paid selection stays disabled even if the file contains billing preferences. Explicit task constraints and stricter limits always apply.
+
+| Preference | How root uses it |
+| --- | --- |
+| `IMAGE_ORDER` | Select `automatic`, `native-first` or `api-first` for eligible routes. |
+| `IMAGE_PRIORITY` | Favor `quality`, `latency` or a `balanced` comparison. |
+| `IMAGE_INTEGRATIONS` | Limit candidates to `native`, `api` or `native,api`. Check actual availability separately. |
+| `IMAGE_MAX_PARALLEL` | Cap simultaneous image requests across workers with a positive integer. |
+| `IMAGE_BILLING_SCOPE` | `both` (default) permits separate task and Story allowances. Limit eligibility to `task` or `story`, or disable spending with `none`. |
+| `IMAGE_BUDGET_USD` | `unlimited` (default) or a total per task or Story including retries. Use plain USD with up to 12 whole and nine fractional digits. Zero disables paid use. |
+| `IMAGE_SPENDING_AUTHORIZATION` | `persistent` (default) covers eligible image work across sessions. `manual` requires explicit approval of each task or Story and its total. |
+
+The installed imagegen API helper and the direct Images API client use the selected project's `OPENAI_API_KEY`. Never put it in the general `.env`, shell environment, command arguments or chat. Never source the file. Follow the [image workflow](workflow/image-generation.md) and installed skill, verify the helper and its dependencies in a trusted Python environment and preview without a key.
+
+The [direct client](workflow/image-generation.md#preview-the-direct-client) supports generation and raster-input edits with PNG, JPEG, WebP, editable SVG and animated GIF output where the model and project allow them. Run `python3 setup.py --image-preview --help` for options. A local preview checks settings and file paths without sending a request. Verify project access and inspect actual files separately.
+
+Root opens [one shared image budget](workflow/image-generation.md#share-one-approved-allowance) per task or Story under the applicable authorization. Use `python3 setup.py --image-budget show ID` to check the private record. Each `--authorized-image ID ASSET ATTEMPT MAX_USD [direct] generate ...` or `edit` invocation can incur charges. Include `direct` for one Images API send without automatic retries. Omit it for the installed helper. Both reserve a finite upper bound including all possible sends, even with an unlimited total. The launcher isolates Python, supplies only the selected key and suppresses helper diagnostics. Root verifies the result and reconciles each charge before settling it. Returned token usage alone cannot confirm charges. A failure or cancellation can still cost money.
+
 ## Other integrations
 
-Use `python3 setup.py --enable context7` to register hosted Context7. Supply any optional key through a private environment registration. In a fresh session in each client, make a documentation lookup with the library ID and version, and check the returned source tag before relying on an exact match. An unavailable optional service leaves unrelated tasks available. [Context7 for Codex](https://context7.com/guides/codex-mcp-setup)
+Use `python3 setup.py --enable context7` to register hosted Context7. The [private credential guide](#private-tool-credentials) explains optional key and native authentication choices. In a fresh session in each client, make a documentation lookup with the library ID and version, and check the returned source tag before relying on an exact match. An unavailable optional service leaves unrelated tasks available. [Context7 for Codex](https://context7.com/guides/codex-mcp-setup)
 
 For Chrome DevTools, install Node.js 24 LTS with npm and a supported Chrome browser, then run `python3 setup.py --enable chrome-devtools`. Setup registers 1.16.0 with a temporary headless profile and disables usage statistics, CrUX requests and Chrome DevTools MCP config discovery. Explicit selection also updates the exact former `npx` registration with its reviewed flags. Setup leaves custom launchers, flags and launch environments for the operator to manage. Verify a page snapshot in a fresh session using the returned page ID. `--check-updates` reads the registered `npx` pin separately from the installed version, which requires checking a running server. [Chrome DevTools MCP 1.16.0](https://github.com/ChromeDevTools/chrome-devtools-mcp/releases/tag/chrome-devtools-mcp-v1.16.0) · [Configuration](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/chrome-devtools-mcp-v1.16.0/docs/configuration.md)
 
@@ -204,6 +277,8 @@ Use $mattpocock-skills:implement-spec for <approved spec URL>. Continue from its
 ```
 
 The [one-PR contract](workflow/execute.md) covers implementation. For a resumed task, follow [recovery](workflow/recover.md) to identify the current phase and next action.
+
+When a Story needs original artwork, choose an eligible route and give any generation-only worker a named staging destination. Continue independent tickets while the owner waits for the selected assets. [Image generation](workflow/image-generation.md) · [Artwork grants](workflow/execute.md#delegate-a-collection-of-assets)
 
 - For an existing project's Matt conventions or a first-time setup, see [project compatibility](workflow/project-check.md).
 - For the current phase, see the [workflow index](workflow/README.md). The [glossary](GLOSSARY.md) defines roles and terms, and the [cleanup decision](docs/adr/0001-clean-up-task-files-at-workflow-transitions.md) records why cleanup follows task transitions.

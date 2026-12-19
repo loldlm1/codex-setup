@@ -25,6 +25,8 @@ Global installation leaves consuming project conventions intact. Explicitly sele
 
 ## Use tools deliberately
 
+For artwork, [choose the medium and inspect the result](image-generation.md). Native generation and precise vector work can proceed without an Images API key.
+
 Start with `rg --files` or `rg -n` for direct lookups. Use `rtk bypass <command>` for exact unfiltered output. Keep hook trust under Codex's native controls and apply changes through native hook review.
 
 Use selected optional integrations only for relevant work. For a focused dependency question, use Context7 with the project's version when available. For cross-module investigation, use Graphify only in an eligible, explicitly scoped worktree and respect project exclusions. Keep Codex Home outside indexing. The authorized writer runs the command below for first preparation or after relevant edits. Read-only helpers reuse that graph. Pass the absolute root as `project_path` on each query and verify consequential findings against source. Use direct source inspection for private Codex state, uncertain results or unavailable integrations.

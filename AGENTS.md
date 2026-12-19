@@ -14,7 +14,7 @@ At startup, coordinators and fresh workers read [SOUL.md](workflow/SOUL.md) and 
 
 ## Delegation
 
-Delegate when it materially helps and is permitted. Root owns assignments, grants, integration and tracker progress. Preserve fresh scoped ownership and required review independence. The limits are six workers in total besides root and three implementers, subject to stricter host or project limits. Before dispatch, follow the [execution contract](workflow/execute.md) for role, model, reasoning effort, resources and readiness.
+Handle small work directly when practical. Root chooses the smallest useful team and owns grants, integration and tracker progress. Apply the tightest host, project, operator, resource and phase limits, with at most three simultaneous implementers. Count outstanding workers and unused reservations across sessions. Preserve fresh scoped ownership and required review independence. Before dispatch, follow the [execution contract](workflow/execute.md) for capacity, role, model, reasoning effort and readiness.
 
 ## Authority and continuity
 

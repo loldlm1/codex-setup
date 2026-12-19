@@ -1,5 +1,6 @@
 """Public installer checks. The real Codex CLI and release downloads require network."""
 import errno
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,7 @@ import tomllib
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
-RELEASE = "2.0.0"
+RELEASE = "2.1.0"
 CODEX = Path(shutil.which("codex")).resolve()
 
 
@@ -43,6 +44,7 @@ class Setup(unittest.TestCase):
             "XDG_DATA_HOME": str(self.user / ".local/share"),
             "XDG_STATE_HOME": str(self.user / ".local/state"),
         }
+        self.env.pop("CONTEXT7_API_KEY", None)
         # A reviewed update may replace a recognized RTK binary. Keep host RTK
         # off the installer's PATH while preserving access to its other tools.
         tools = self.root / "fixture-tools"
@@ -123,9 +125,484 @@ class Setup(unittest.TestCase):
         self.assertEqual(list(self.user.iterdir()), [])
         self.update()
         self.assertTrue((self.home / "AGENTS.md").is_file())
+        self.assertFalse((self.home / ".env").exists())
         config = tomllib.loads((self.home / "config.toml").read_text())
         self.assertEqual(config["sandbox_mode"], "workspace-write")
         self.assertEqual(config["approval_policy"], "on-request")
+
+    def test_private_images_preview_and_guided_creation_are_independent(self):
+        private = self.home / ".private/images.env"
+        preview = self.update("--dry-run", "--create-private", "images")
+        self.assertIn(f"Create {private}", preview.stdout)
+        self.assertIn("OPENAI_API_KEY", preview.stdout)
+        self.assertFalse(self.home.exists())
+        # Safe defaults, apply, decline general tools and prepare images.
+        self.run_command(sys.executable, self.source / "setup.py", "--configure", input="\n\n\n\ny\n\ny\n")
+        self.assertFalse((self.home / ".env").exists())
+        self.assertEqual(private.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(private.read_bytes(), (self.home / "workflow/templates/images.env.example").read_bytes())
+        self.assertIn("OPENAI_API_KEY: missing", self.status())
+
+    def test_private_images_rejects_replaced_or_linked_directory_before_creation(self):
+        directory = self.home / ".private"
+        directory.mkdir(mode=0o700, parents=True)
+        refused = self.update_with_audit("""
+            def audit(event, args):
+                if event == "builtins.input" and "Apply these changes" in args[0]:
+                    path = Path(os.environ["CODEX_HOME"]) / ".private"
+                    path.rename(path.with_name("old"))
+                    path.mkdir(mode=0o700)
+        """, "--configure", "--create-private", "images", input="\n\n\ny\n")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse((directory / "images.env").exists())
+        directory.rmdir()
+        directory.symlink_to(self.home / "old")
+        refused = self.update("--dry-run", "--create-private", "images", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(directory.is_symlink())
+        self.assertFalse((directory / "images.env").exists())
+        directory.unlink()
+        refused = self.update_with_audit("""
+            def audit(event, args):
+                if event == "os.mkdir" and Path(args[0]).name == ".private":
+                    home = Path(os.environ["CODEX_HOME"])
+                    home.rename(home.with_name("moved"))
+                    home.mkdir(mode=0o700)
+        """, "--create-private", "images")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(directory.exists())
+
+    def test_private_creation_never_connects_the_image_key_to_a_dangling_tools_link(self):
+        self.home.mkdir()
+        images = self.home / ".private/images.env"
+        tools = self.home / ".env"
+        tools.symlink_to(".private/images.env")
+        refused = self.update("--dry-run", "--create-private", "images", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(".env", refused.stderr)
+        tools.unlink()
+        (self.home / "local").touch()
+        refused = self.update_with_audit("""
+            def audit(event, args):
+                if event == "builtins.input" and "Apply these changes" in args[0]:
+                    (Path(os.environ["CODEX_HOME"]) / ".env").symlink_to(".private/images.env")
+        """, "--configure", "--create-private", "images", input="\n\n\ny\n")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(".env", refused.stderr)
+        self.assertFalse(images.exists())
+        self.assertEqual(tools.readlink(), Path(".private/images.env"))
+
+    def test_private_images_preserves_a_save_or_link_at_publication(self):
+        images = self.home / ".private/images.env"
+        target = self.root / "managed.env"
+        contents = "OPENAI_API_KEY=synthetic-late-save\n"
+        target.write_text(contents)
+        for link in (False, True):
+            refused = self.update_with_audit(f"""
+                path = Path(os.environ["CODEX_HOME"]) / ".private/images.env"
+                target = Path.cwd() / "managed.env"
+                def audit(event, args):
+                    if event == "os.link" and Path(args[1]).name == path.name:
+                        if {link}:
+                            path.symlink_to(target)
+                        else:
+                            path.write_bytes(target.read_bytes())
+            """, "--create-private", "images")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(str(images), refused.stderr)
+            self.assertNotIn("synthetic-late-save", refused.stdout + refused.stderr)
+            self.assertEqual(images.read_text(), contents)
+            if link:
+                self.assertEqual(images.readlink(), target)
+            images.unlink()
+        self.assertEqual(target.read_text(), contents)
+
+    def test_private_images_key_alone_enables_persistent_unlimited_tasks_and_stories(self):
+        private = self.home / ".private/images.env"
+        private.parent.mkdir(mode=0o700, parents=True)
+        private.touch(mode=0o600)
+        contents = "OPENAI_API_KEY=synthetic-local\n"
+        private.write_text(contents)
+        result = self.update("--image-preferences")
+        self.assertCountEqual(result.stdout.splitlines(), [
+            "IMAGE_BILLING_SCOPE=both", "IMAGE_BUDGET_USD=unlimited",
+            "IMAGE_SPENDING_AUTHORIZATION=persistent",
+        ])
+        status = self.status()
+        self.assertIn("persistent", status)
+        self.assertIn("unlimited", status)
+        self.assertNotIn("synthetic-local", status + result.stderr)
+        self.assertEqual(private.read_text(), contents)
+
+    def test_private_images_template_spending_depends_on_the_private_key(self):
+        private = self.home / ".private/images.env"
+        self.env["OPENAI_API_KEY"] = "synthetic-ambient"
+        created = self.update("--create-private", "images")
+        self.assertIn("unlimited", created.stdout)
+        template = private.read_text()
+        (self.home / ".env").write_text("OPENAI_API_KEY=synthetic-shared\n")
+        for key in ("", "synthetic-local", "'  '"):
+            private.write_text(template.replace("OPENAI_API_KEY=", f"OPENAI_API_KEY={key}"))
+            settings = self.update("--image-preferences").stdout
+            self.assertNotIn("synthetic", settings)
+            self.assertIn("IMAGE_ORDER=automatic", settings)
+            self.assertIn("IMAGE_PRIORITY=balanced", settings)
+            self.assertIn("IMAGE_MAX_PARALLEL=1", settings)
+            if key == "synthetic-local":
+                self.assertIn("IMAGE_BILLING_SCOPE=both", settings)
+                self.assertIn("IMAGE_BUDGET_USD=unlimited", settings)
+                self.assertIn("IMAGE_SPENDING_AUTHORIZATION=persistent", settings)
+            else:
+                self.assertIn("IMAGE_BILLING_SCOPE=none", settings)
+                self.assertIn("disabled", self.status())
+                refused = self.update("--image-budget", "open", "task", "catalog", "0.10", check=False)
+                self.assertNotEqual(refused.returncode, 0)
+
+    def test_private_images_only_exposes_validated_preferences(self):
+        private = self.home / ".private/images.env"
+        private.parent.mkdir(mode=0o700, parents=True)
+        private.touch(mode=0o600)
+        sentinel = "synthetic-image-sentinel"
+        for order in ("automatic", "native-first", "api-first"):
+            choices = (f"IMAGE_ORDER={order}\nIMAGE_PRIORITY=latency\nIMAGE_INTEGRATIONS=api\n"
+                       "IMAGE_MAX_PARALLEL=2\nIMAGE_BILLING_SCOPE=story\nIMAGE_BUDGET_USD=1.25\n")
+            private.write_text(choices + f"OPENAI_API_KEY={sentinel}\nUNRELATED={sentinel}\n")
+            result = self.update("--image-preferences")
+            self.assertCountEqual(result.stdout.splitlines(), choices.splitlines() +
+                                  ["IMAGE_SPENDING_AUTHORIZATION=persistent"])
+            status = self.status()
+            self.assertIn("OPENAI_API_KEY: configured", status)
+            self.assertIn("capped", status)
+            self.assertNotIn("1.25", status)
+            self.assertNotIn(sentinel, status + result.stderr)
+        for setting in (f"IMAGE_ORDER={sentinel}", f"IMAGE_BUDGET_USD={sentinel}", "IMAGE_ORDER=$(touch marker)",
+                        f"IMAGE_SPENDING_AUTHORIZATION={sentinel}", "IMAGE_ORDER=automatic\nIMAGE_ORDER=api-first"):
+            private.write_text(f"OPENAI_API_KEY={sentinel}\n{setting}\n")
+            refused = self.update("--image-preferences", check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertNotIn(sentinel, refused.stdout + refused.stderr + self.status())
+            self.assertFalse((self.root / "marker").exists())
+
+    def test_private_images_only_accepts_budgets_the_launcher_can_open(self):
+        private = self.home / ".private/images.env"
+        private.parent.mkdir(mode=0o700, parents=True)
+        private.touch(mode=0o600)
+        for limit in ("0.0000000001", "1000000000000", "Infinity", "nan", "1e2", "-1"):
+            private.write_text(f"OPENAI_API_KEY=synthetic-local\nIMAGE_BUDGET_USD={limit}\n")
+            self.assertNotEqual(self.update("--image-preferences", check=False).returncode, 0)
+            self.assertIn("OPENAI_API_KEY: unchecked", self.status())
+            self.assertNotEqual(self.update("--image-budget", "open", "task", "logo", check=False).returncode, 0)
+        private.write_text("OPENAI_API_KEY=synthetic-local\nIMAGE_BUDGET_USD=0.000000001\n")
+        self.update("--image-budget", "open", "task", "logo")
+        report = json.loads(self.update("--image-budget", "show", "logo").stdout)
+        self.assertEqual(report["limit_usd"], "0.000000001")
+
+    def test_private_images_status_preserves_disabled_settings_with_a_key(self):
+        private = self.home / ".private/images.env"
+        private.parent.mkdir(mode=0o700, parents=True)
+        private.touch(mode=0o600)
+        for preference in ("IMAGE_BUDGET_USD=0.00", "IMAGE_BILLING_SCOPE=none", "IMAGE_INTEGRATIONS=native"):
+            private.write_text(f"OPENAI_API_KEY=synthetic-local\n{preference}\n")
+            self.assertIn("Paid image requests disabled", self.status())
+            self.assertIn(preference, self.update("--image-preferences").stdout)
+
+    def test_private_images_partial_preferences_agree_at_selection_and_launch(self):
+        self.update("--create-private", "images")
+        private = self.home / ".private/images.env"
+        private.write_text("IMAGE_BUDGET_USD=0.25\nIMAGE_BILLING_SCOPE=task\nOPENAI_API_KEY=synthetic-key\n")
+        helper = self.home / "skills/.system/imagegen/scripts/image_gen.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.write_text('from pathlib import Path\nPath("started").touch()\n')
+        brief = self.root / "brief.json"
+        brief.write_text(json.dumps({
+            "kind": "creative", "format": "png", "approved_routes": ["native", "api"],
+            "api_authorized": True, "remaining_budget_usd": "0.25",
+            "routes": {"native": {"available": True, "formats": ["png"], "suitable": True},
+                       "api": {"available": True, "formats": ["png"], "suitable": True, "key_configured": True,
+                               "estimated_cost_usd": "0.10", "verified_advantage": ["balanced"]}},
+        }))
+        preferences = self.update("--image-preferences").stdout
+        route = self.run_command(sys.executable, self.home / "workflow/image_route.py", brief,
+                                 "--preferences-stdin", input=preferences)
+        self.assertEqual(json.loads(route.stdout)["route"], "api")
+        self.update("--image-budget", "open", "task", "catalog", "0.25")
+        self.update("--authorized-image", "catalog", "day", "day-1", "0.10", "generate", "--prompt", "synthetic")
+        self.assertTrue((self.root / "started").exists())
+
+    def test_private_images_confines_selected_key_to_the_authorized_helper(self):
+        import hashlib
+        sentinel = "synthetic-image-sentinel"
+        setup_env = self.env.copy()
+        self.env.update(OPENAI_API_KEY="unrelated", OPENAI_BASE_URL="https://invalid.invalid/",
+                        OPENAI_PROJECT_ID="unrelated", HTTPS_PROXY="unrelated")
+        private = self.home / ".private/images.env"
+        private.parent.mkdir(mode=0o700, parents=True)
+        target = self.root / "selected-project"
+        target.touch(mode=0o600)
+        private.symlink_to(target)
+        choices = ("IMAGE_INTEGRATIONS=api\nIMAGE_BUDGET_USD=0.25\nIMAGE_BILLING_SCOPE=task\n"
+                   "OPENAI_BASE_URL=https://invalid.invalid/\n")
+        original = choices + f"OPENAI_API_KEY={sentinel}\n"
+        private.write_text(original)
+        helper = self.home / "skills/.system/imagegen/scripts/image_gen.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text(f"""import hashlib, os, sys
+from pathlib import Path
+key = os.environ["OPENAI_API_KEY"]
+assert hashlib.sha256(key.encode()).hexdigest() == "{hashlib.sha256(sentinel.encode()).hexdigest()}"
+assert key not in str(sys.argv)
+assert "OPENAI_PROJECT_ID" not in os.environ and "HTTPS_PROXY" not in os.environ
+assert os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1") == "https://api.openai.com/v1"
+print(key)
+print(key, file=sys.stderr)
+Path("observed").write_text(" ".join(sys.argv[1:]))
+sys.exit(1 if "fail" in sys.argv else 0)
+""")
+        observed = self.root / "observed"
+        self.update("--image-budget", "open", "task", "catalog", "0.25")
+        args = ("--authorized-image", "catalog", "day", "day-1", "0.10", "generate", "--prompt", "synthetic")
+        # Observe a sibling worker started at the same process boundary.
+        result = self.update_with_audit("""
+            import subprocess
+            def audit(event, args):
+                if event == "subprocess.Popen" and "generate" in args[1]:
+                    subprocess.run([sys.executable, "-c",
+                        'import os; assert os.environ["OPENAI_API_KEY"] == "unrelated"; print("worker checked")'],
+                        check=True)
+        """, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("worker checked", result.stdout)
+        self.assertEqual(observed.read_text(), "generate --prompt synthetic")
+        failure = self.update(*args[:2], "night", "night-1", *args[4:-1], "fail", check=False)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertEqual(observed.read_text(), "generate --prompt fail")
+        observed.unlink()
+        self.env = setup_env
+        repeated = self.update_with_audit(f"""
+            def audit(event, args):
+                if event == "subprocess.Popen" and "{sentinel}" in str((args[1], args[3], os.environ)):
+                    raise RuntimeError("Image credential exposed to another process")
+        """, "--create-private", "images", "--create-private", "tools")
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertFalse(observed.exists())
+        self.assertEqual(private.readlink(), target)
+        self.assertEqual(target.read_text(), original)
+        for run in (result, failure, repeated):
+            self.assertNotIn(sentinel, run.stdout + run.stderr)
+        for folder in (".codex-setup", "workflow"):
+            for record in (self.home / folder).rglob("*"):
+                if record.is_file():
+                    self.assertNotIn(sentinel.encode(), record.read_bytes())
+
+    def test_private_images_missing_or_disabled_api_never_runs_the_helper(self):
+        self.env["OPENAI_API_KEY"] = "inherited-key"
+        helper = self.home / "skills/.system/imagegen/scripts/image_gen.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text('from pathlib import Path\nPath("started").touch()\n')
+        private = self.home / ".private/images.env"
+        private.parent.mkdir(mode=0o700)
+        private.touch(mode=0o600)
+        choices = ("IMAGE_INTEGRATIONS=api\nIMAGE_BUDGET_USD=1.00\nIMAGE_BILLING_SCOPE=story\n"
+                   "OPENAI_API_KEY=synthetic-secret\n")
+        private.write_text(choices)
+        self.update("--image-budget", "open", "story", "catalog", "0.25")
+        args = ("--authorized-image", "catalog", "day", "day-1", "0.10", "generate", "--prompt", "synthetic")
+        for value in (choices.replace("api", "native"), choices.replace("story", "none"),
+                      choices.replace("1.00", "0.00"), choices.replace("synthetic-secret", ""),
+                      choices + "IMAGE_SPENDING_AUTHORIZATION=manual\n"):
+            private.write_text(value)
+            opened = self.update("--image-budget", "open", "story", "other", check=False)
+            self.assertNotEqual(opened.returncode, 0)
+            failure = self.update(*args, check=False)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertNotIn("synthetic-secret", failure.stdout + failure.stderr)
+        private.unlink()
+        self.assertNotEqual(self.update(*args, check=False).returncode, 0)
+        private.touch(mode=0o600)
+        private.write_text(choices)
+        for command in (args + ("--dry-run",), args + ("--dry",), args + ("--help",),
+                        (*args[:5], "other"), ("--dry-run", *args), ("--authorized-image", "generate", "--prompt", "synthetic")):
+            self.assertNotEqual(self.update(*command, check=False).returncode, 0)
+        (self.home / ".env").symlink_to(private)
+        self.assertNotEqual(self.update(*args, check=False).returncode, 0)
+        (self.home / ".env").unlink()
+        private.chmod(0o644)
+        self.assertNotEqual(self.update(*args, check=False).returncode, 0)
+        self.assertFalse((self.root / "started").exists())
+
+    def test_interrupted_private_creation_never_leaves_a_second_name_for_later_edits(self):
+        options = ("--create-private", "tools", "--create-private", "images")
+        stopped = self.update_with_audit("""
+            tools = Path(os.environ["CODEX_HOME"]) / ".env"
+            def audit(event, args):
+                if tools.exists():
+                    os._exit(79)
+        """, *options)
+        self.assertEqual(stopped.returncode, 79, stopped.stderr)
+        tools = self.home / ".env"
+        self.assertEqual(tools.stat().st_nlink, 1)
+        self.assertEqual(tools.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(tools.read_bytes(), (self.home / "workflow/templates/.env.example").read_bytes())
+        contents = "CONTEXT7_API_KEY=synthetic-managed-key\nUNRELATED=keep\n"
+        tools.write_text(contents)
+        retry = self.update(*options)
+        self.assertIn(str(tools), retry.stdout)
+        self.assertIn("workflow/templates/.env.example", retry.stdout)
+        self.assertEqual(tools.read_text(), contents)
+        images = self.home / ".private/images.env"
+        self.assertEqual(images.read_bytes(), (self.home / "workflow/templates/images.env.example").read_bytes())
+
+    def test_private_tools_preview_and_opt_in_creation(self):
+        private = self.home / ".env"
+        preview = self.update("--dry-run", "--create-private", "tools")
+        self.assertIn(f"Create {private}", preview.stdout)
+        self.assertIn("CONTEXT7_API_KEY", preview.stdout)
+        self.assertFalse(self.home.exists())
+        self.update("--create-private", "tools")
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        self.assertIn("CONTEXT7_API_KEY", private.read_text())
+        self.assertEqual(self.home.stat().st_mode & 0o777, 0o700)
+        self.assertTrue((self.home / "workflow/templates/.env.example").is_file())
+        self.assertIn("CONTEXT7_API_KEY: missing", self.status())
+        original = private.read_bytes()
+        self.update("--create-private", "tools")
+        self.assertEqual(private.read_bytes(), original)
+
+    def test_private_tools_preserves_operator_symlink_and_redacts_values(self):
+        self.home = self.root / "alternate"
+        self.env["CODEX_HOME"] = str(self.home)
+        self.home.mkdir()
+        sentinel = "synthetic-context7-sentinel"
+        target = self.root / "existing.env"
+        values = f"# Local choices\nCONTEXT7_API_KEY='{sentinel}'\nUNRELATED=keep\n".encode()
+        target.write_bytes(values)
+        target.chmod(0o600)
+        private = self.home / ".env"
+        private.symlink_to(target)
+        preview = self.update("--dry-run", "--create-private", "tools")
+        applied = self.update_with_audit("""
+            def audit(event, args):
+                if event == "subprocess.Popen" and "synthetic-context7-sentinel" in str(args[1]):
+                    raise RuntimeError("Private credential in subprocess arguments")
+        """, "--create-private", "tools")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        status = self.status()
+        self.assertIn("CONTEXT7_API_KEY: configured", status)
+        self.assertIn("locally checked", status)
+        self.assertTrue(private.is_symlink())
+        self.assertEqual(private.readlink(), target)
+        self.assertEqual(target.read_bytes(), values)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        for output in (preview.stdout, preview.stderr, applied.stdout, applied.stderr, status):
+            self.assertNotIn(sentinel, output)
+        for record in (self.home / ".codex-setup").rglob("*"):
+            if record.is_file():
+                self.assertNotIn(sentinel.encode(), record.read_bytes())
+
+    def test_private_tools_broken_link_and_concurrent_save_are_not_replaced(self):
+        self.home.mkdir()
+        private = self.home / ".env"
+        target = self.root / "missing.env"
+        private.symlink_to(target)
+        refusal = self.update("--dry-run", "--create-private", "tools", check=False)
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertIn("Reconcile", refusal.stderr)
+        self.assertEqual(private.readlink(), target)
+        self.assertFalse(target.exists())
+        self.assertIn("unchecked", self.status())
+        private.unlink()
+        (self.home / "local").touch()
+        sentinel = "synthetic-late-save"
+        refused = self.update_with_audit(f"""
+            def audit(event, args):
+                if event == "builtins.input" and "Apply these changes" in args[0]:
+                    (Path(os.environ["CODEX_HOME"]) / ".env").write_text("CONTEXT7_API_KEY={sentinel}\\n")
+        """, "--configure", "--create-private", "tools", input="\n\n\ny\n")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("changed during setup", refused.stderr)
+        self.assertNotIn(sentinel, refused.stdout + refused.stderr)
+        self.assertEqual(private.read_text(), f"CONTEXT7_API_KEY={sentinel}\n")
+
+    def test_guided_private_tools_creation_requires_opt_in(self):
+        setup = (sys.executable, self.source / "setup.py", "--configure")
+        # Safe permissions, no optional MCPs, apply setup, then opt in to .env.
+        result = self.run_command(*setup, input="\n\n\n\ny\ny\n")
+        self.assertIn(f"Create {self.home / '.env'}", result.stdout)
+        self.assertEqual((self.home / ".env").stat().st_mode & 0o777, 0o600)
+
+    def test_private_tools_values_remain_ignored_in_colocated_checkout(self):
+        self.editable_source()
+        self.home = self.source
+        self.env["CODEX_HOME"] = str(self.home)
+        self.update("--create-private", "tools")
+        private = self.home / ".env"
+        sentinel = "synthetic-local-credential"
+        private.write_text(f"CONTEXT7_API_KEY={sentinel}\n")
+        git = ("git", "-C", self.home)
+        ignored = self.run_command(*git, "check-ignore", ".env")
+        visible = self.run_command(*git, "status", "--short", "--untracked-files=all")
+        self.assertEqual(ignored.stdout.strip(), ".env")
+        self.assertNotIn("?? .env", visible.stdout)
+        self.assertNotIn(sentinel, self.run_command(*git, "diff", "HEAD").stdout)
+        self.assertNotIn(sentinel, self.status())
+
+    def test_private_settings_survive_interrupted_migration_rollback_and_uninstall(self):
+        self.legacy_checkout()
+        separate = self.source
+        self.source = self.home
+        options = ("--create-private", "tools", "--create-private", "images")
+        tools = self.home / ".env"
+        images = self.home / ".private/images.env"
+        config = self.home / "config.toml"
+        config.write_text('model = "local-model"\n')
+        self.update(*options)
+        target = self.root / "managed.env"
+        images.rename(target)
+        images.symlink_to(target)
+        # Unique per run so the test source itself is safe to export.
+        sentinel = f"synthetic-{self.root.name}"
+        tool_values = f"CONTEXT7_API_KEY={sentinel}-tool\nLOCAL=keep\n"
+        image_values = f"OPENAI_API_KEY={sentinel}-image\nIMAGE_ORDER=native-first\n"
+        tools.write_text(tool_values)
+        target.write_text(image_values)
+        git = ("git", "-C", self.home)
+        visible = self.run_command(*git, "ls-files", "--cached", "--others", "--exclude-standard")
+        self.assertNotIn(".env", visible.stdout.splitlines())
+        self.assertNotIn(".private/images.env", visible.stdout.splitlines())
+        self.run_command(*git, "archive", "--output", self.root / "portable.tar", "HEAD")
+
+        def check_private(result):
+            self.assertNotIn(sentinel, result.stdout + result.stderr)
+            self.assertEqual(images.readlink(), target)
+            self.assertEqual(tools.read_text(), tool_values)
+            self.assertEqual(target.read_text(), image_values)
+            self.assertEqual(tomllib.loads(config.read_text())["model"], "local-model")
+            # Include the portable archive, logs, receipts, backups and interrupted records.
+            for path in self.root.rglob("*"):
+                if path not in (tools, target) and not path.is_symlink() and path.is_file():
+                    self.assertFalse(sentinel.encode() in path.read_bytes(), path)
+
+        check_private(self.update(*options))
+        self.source = separate
+        stopped = self.update_with_audit("""
+            def audit(event, args):
+                if os.path.isdir(os.environ["CODEX_HOME"] + ".setup-recovery/git"):
+                    os._exit(78)
+        """, "--migrate", *options)
+        self.assertEqual(stopped.returncode, 78, stopped.stderr)
+        check_private(stopped)
+        tool_values = f"CONTEXT7_API_KEY={sentinel}-new\nLOCAL=edited\n"
+        image_values = f"OPENAI_API_KEY={sentinel}-rotated\nIMAGE_ORDER=api-first\n"
+        tools.write_text(tool_values)
+        target.write_text(image_values)
+        refused = self.update("--uninstall", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        check_private(refused)
+        for args in (("--migrate", *options), ("--status",), ("--rollback",),
+                     ("--uninstall", "--dry-run"), ("--uninstall",), ("--uninstall",)):
+            with self.subTest(operation=args):
+                check_private(self.update(*args))
 
     def test_preview_and_apply_report_existing_hook_conflict_without_changes(self):
         self.home.mkdir()

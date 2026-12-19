@@ -36,6 +36,18 @@ The owner of an assigned deliverable and its focused validation.
 
 A delegate who inspects only the granted sources and returns findings within the assigned bounds.
 
+## Worker capacity
+
+The tightest applicable host, project, operator, resource and phase limit. Count active workers, separate native roots, unresolved allocations and unused granted positions once each. Verify the native concurrency the work will rely on. [Allocation walkthroughs](workflow/execute.md#allocation-walkthroughs)
+
+## Generation-only worker
+
+A delegate authorized to write named artwork outputs in a dedicated staging area. The implementer owns import and production edits. The delegate consumes worker capacity while the grant is outstanding. [Artwork grants](workflow/execute.md#delegate-a-collection-of-assets)
+
+## Image allowance
+
+One paid-image budget shared by root and workers for a task or Story, authorized persistently or by explicit approval. A total can be unlimited or capped. Each attempt still reserves a finite amount until root reconciles its cost. [Shared image allowance](workflow/image-generation.md#share-one-approved-allowance)
+
 ## Native operational readiness
 
 Observed operation of a needed tool or capability in the intended Codex context. [Readiness checks](workflow/readiness.md)

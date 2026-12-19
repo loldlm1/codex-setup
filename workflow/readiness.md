@@ -53,6 +53,10 @@ policy. Verify positive ownership and current identity before cleanup. Preserve
 foreign and private resources, and honor the project's restrictions and native
 auth, trust, and configuration controls.
 
+## Image capabilities
+
+For tasks requiring artwork, qualify the actual generation operation and medium using the [image workflow](image-generation.md). Keep missing, configured, locally checked and operational access distinct. Check the intended client's supported mode and output format, private preferences and billing authority, and applicable quality, cost and latency evidence. A keyless native route remains available when the intended client supports it. A model name or request preview does not qualify project access or comparative quality. Use the non-billable synthetic Story checks to verify route selection and export handling. Before a live paid trial, confirm [persistent or manual authorization](image-generation.md#check-spending-authority) covers the trial and reserve its full estimated maximum. Without qualifying evidence, keep only dependent work pending.
+
 ## Recovery and handoff
 
 On configuration/runtime/plugin/skill/launch/role-policy change, update the

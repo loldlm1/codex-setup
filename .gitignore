@@ -58,6 +58,7 @@
 !/workflow/execute.md
 !/workflow/graphify-version.txt
 !/workflow/image-generation.md
+!/workflow/image_route.py
 !/workflow/prepare-graph.py
 !/workflow/project-check.md
 !/workflow/qa.md
@@ -67,4 +68,6 @@
 !/workflow/templates/
 /workflow/templates/*
 !/workflow/templates/execution-record.md
+!/workflow/templates/.env.example
+!/workflow/templates/images.env.example
 /workflow/templates/*/

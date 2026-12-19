@@ -21,7 +21,7 @@ if sys.version_info < (3, 11):
 sys.dont_write_bytecode = True
 import tomllib
 from installer.migration import git, migrate, shared_base
-from installer import codex, rtk, updates
+from installer import codex, image_budget, private_files, rtk, updates
 from installer.recovery import PENDING_UNINSTALL, Update, check_setting, check_storage, digest, guidance_path, value
 from installer.prerequisites import check_prerequisites
 
@@ -384,6 +384,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="show the last successful setup without applying changes")
+    mode.add_argument("--image-preferences", action="store_true", help="show only validated image preferences")
+    mode.add_argument("--image-budget", nargs="+", help="open, approve, show or settle a shared image allowance")
+    mode.add_argument("--image-preview", nargs=argparse.REMAINDER,
+                      help="validate a direct Images API request locally without credentials")
+    mode.add_argument("--authorized-image", nargs=argparse.REMAINDER,
+                      help="reserve and run ID ASSET ATTEMPT MAX_USD [direct] generate|edit ...")
     mode.add_argument("--rollback", action="store_true", help="restore the installation before the latest update")
     mode.add_argument("--uninstall", action="store_true", help="remove changes recorded by setup")
     mode.add_argument("--check-updates", action="store_true", help="compare tool versions with upstream release metadata")
@@ -394,15 +400,37 @@ def main():
                         help="select full access with no approval prompts on a fresh home")
     parser.add_argument("--enable", action="append", default=[], choices=OPTIONAL_INTEGRATIONS,
                         help="enable an optional integration; repeat for more than one")
+    parser.add_argument("--create-private", action="append", default=[], choices=private_files.FILES,
+                        help="create a missing private host settings file; repeat to select files")
     parser.add_argument("--migrate", action="store_true", help="move a Git-backed home to a separate checkout")
     args = parser.parse_args()
+    if (args.image_preferences or args.image_budget or args.image_preview is not None
+            or args.authorized_image is not None) and (
+            args.dry_run or args.create_private or args.enable or args.trusted_machine or args.migrate):
+        parser.error("Use image commands separately from setup")
     if args.dry_run and any((args.status, args.rollback, args.check_updates, args.check, args.configure)):
         parser.error("--dry-run is available for setup and --uninstall")
+    if args.create_private and any((args.status, args.rollback, args.uninstall, args.check_updates, args.check)):
+        parser.error("--create-private is available for setup")
     selected = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     home = selected.resolve()
     state = home / ".codex-setup"
     last_success = state / "last-success.json"
     pending_release = state / "pending-release.json"
+    if args.image_preview is not None:
+        from installer.image_request import prepare
+        plan = prepare(home, args.image_preview)
+        print(json.dumps(plan.preview()))
+        return
+    if args.image_budget:
+        image_budget.command(home, args.image_budget)
+        return
+    if args.authorized_image is not None:
+        image_budget.authorized_image(home, args.authorized_image)
+        return
+    if args.image_preferences:
+        private_files.image_preferences(home)
+        return
     if args.check_updates:
         updates.report(home)
         return
@@ -425,6 +453,8 @@ def main():
             print("Local guidance:", "customized" if changed else "clean")
             for name in changed:
                 print(f"  {name}")
+        for kind in private_files.FILES:
+            private_files.status(home, kind)
         return
     if args.check:
         print(*check_prerequisites(home, SOURCE), sep="\n")
@@ -501,10 +531,28 @@ def main():
             if integration not in args.enable and confirm(f"Enable {integration}?"):
                 args.enable.append(integration)
     plan = installation_plan(home, fresh, args.trusted_machine, args.enable, legacy_base)
+    private = {kind: private_files.plan(home, SOURCE, kind) for kind in args.create_private}
     if args.dry_run or args.configure:
         preview(home, fresh, plan, relocate)
+        for kind, file in private.items():
+            private_files.preview(file)
+            private_files.status(home, kind)
     if args.dry_run or (args.configure and not confirm("Apply these changes?")):
         return
+    if args.configure:
+        for kind, path in private_files.FILES.items():
+            if kind in private:
+                continue
+            private_files.status(home, kind)
+            if not os.path.lexists(home / path):
+                try:
+                    candidate = private_files.plan(home, SOURCE, kind)
+                except ValueError as error:
+                    print(error)
+                    continue
+                private_files.preview(candidate)
+                if confirm(f"Create the optional private configuration for {kind}?"):
+                    private[kind] = candidate
     if (selected.resolve() != home or location(home) != destination or location(home / ".git") != git_home
             or fresh_home(selected, home) != empty
             or fresh and not empty and not resuming_fresh_home(update)
@@ -514,6 +562,7 @@ def main():
         raise ValueError(f"Setup inputs changed for {home}. Review the new plan and retry.")
     check_storage(state)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_parent = location(home)
     if state.is_symlink() or (state / "update.lock").is_symlink():
         raise ValueError(f"Reconcile symlink at {state} before updating")
     state.mkdir(mode=0o700, exist_ok=not empty)
@@ -543,6 +592,14 @@ def main():
         if source_release() != release:
             raise ValueError("The source revision or portable files changed during setup; retry from the reviewed checkout")
         update.finish(receipt)
+        for kind, file in private.items():
+            if selected.resolve() != home or location(home) != private_parent:
+                raise ValueError("Private destination changed during setup; review and retry")
+            if not args.configure:
+                private_files.preview(file)
+                if kind == "images":
+                    print(private_files.IMAGE_BILLING_NOTICE)
+            private_files.create(file, home, private_parent)
 
 
 def discard_displaced(saved, target, expected):

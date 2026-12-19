@@ -4,6 +4,7 @@ Use the details needed to resume the work. Link scope, approvals and prior check
 
 - Current revision, branch or PR, and accountable owner.
 - Links to the approved scope, material decisions, scoped grants and immutable review baseline where applicable.
+- For delegated work, the applicable limits and supporting observations, outstanding assignments and unused reservations across sessions, and any pending cancellation or exclusive lease. Link the staffing reason, operator pins, requested settings and observable settings or unknowns.
 - Affected behavior, completed checks and outcomes, and outstanding checks. For a live check, include the operation, inputs and relevant environment identity.
 - Blocker and its resolver when work is waiting.
 - One next action.

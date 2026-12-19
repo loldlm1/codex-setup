@@ -8,6 +8,15 @@ The compatibility contract for the portable setup release covers the documented 
 
 Bump the version once per delivered change or bundle at its highest compatibility impact. Record applicable migrations and keep published release contents immutable. [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html)
 
+## 2.1.0
+
+- Sizes native Story teams against verified capacity and applicable limits while retaining the three-implementer limit and independent Standards and Spec reviews. Allows a generation-only worker to stage named assets alongside independent implementation. [Execution contract](workflow/execute.md)
+- **Paid image defaults.** A private `OPENAI_API_KEY` in `.private/images.env` authorizes unlimited spending for tasks and Stories without repeated approvals. This applies to existing key-only files too. Explicit settings still win. Before adding a key or upgrading, choose any [manual approval, scope or spending limits](README.md#private-image-settings).
+- Adds image route preferences and a [shared allowance](workflow/image-generation.md#share-one-approved-allowance) per task or Story. Concurrent attempts and retries still require finite reservations and verified settlement. Native generation uses Codex sign-in where supported.
+- Adds a direct Images API client for generation and edits with keyless previews, streaming previews, SVG and GIF options, structural output checks, redacted rejection details and separate usage and cost evidence. Both API clients share the same allowance. [Direct client](workflow/image-generation.md#preview-the-direct-client)
+- Adds separate opt-in private examples for tool credentials and image settings, plus local readiness checks. Keyless installation remains the default. Setup, retries, rollback and uninstall preserve operator-managed files and links. [Private configuration](README.md#private-tool-credentials)
+- Supports upgrades in both existing layouts. Preview and apply from the reviewed checkout, then verify the applied revision. [Install or update](README.md#install-or-update)
+
 ## 2.0.0
 
 - **Breaking changes.** Fresh homes use workspace write access, on-request approvals and native model defaults. Full access requires an explicit choice. GitHub CLI is now required. Context7, Graphify and Chrome DevTools are opt-in. Existing homes keep their preferences, including absent permission keys.

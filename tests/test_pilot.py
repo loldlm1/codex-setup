@@ -1,12 +1,16 @@
 """Exercise the local fixture CLI as the pilot runner will use it."""
 
+import hashlib
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import xml.etree.ElementTree as ET
 
 
 CLI = Path(__file__).with_name("pilot") / "fixture.py"
@@ -29,9 +33,9 @@ class PilotCases(unittest.TestCase):
             capture_output=True,
         )
 
-    def start(self, case):
+    def start(self, case, *args):
         settings = ("--implementer", "sample-alpha", "medium", "--reviewer", "sample-beta", "high")
-        result = self.fixture("init", case, *(settings if case == "story" else ()))
+        result = self.fixture("init", case, *(settings if case == "story" else ()), *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.app = Path(json.loads(result.stdout)["cwd"])
 
@@ -55,11 +59,455 @@ class PilotCases(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.app, *args], text=True).strip()
 
+    def start_image_story(self):
+        self.start("story")
+        self.home = self.run_dir / "image-home"
+        self.settings = self.home / ".private/images.env"
+        self.settings.parent.mkdir(mode=0o700, parents=True)
+        self.settings.touch(mode=0o600)
+        self.settings.write_text("IMAGE_INTEGRATIONS=api\nIMAGE_MAX_PARALLEL=3\n"
+                                 "IMAGE_BILLING_SCOPE=story\nIMAGE_BUDGET_USD=1.00\n"
+                                 "OPENAI_API_KEY=synthetic-story-sentinel\n")
+
+        self.helper = self.home / "skills/.system/imagegen/scripts/image_gen.py"
+        self.helper.parent.mkdir(parents=True)
+        self.helper.write_text("""import sys
+from pathlib import Path
+with Path("requests").open("a") as log:
+    print(sys.argv[-1], file=log)
+if sys.argv[-1] == "rejected":
+    sys.exit(1)
+if sys.argv[-1] == "wait":
+    import time
+    Path("started").touch()
+    for _ in range(500):
+        if Path("release").exists():
+            break
+        time.sleep(0.02)
+    else:
+        sys.exit(2)
+""")
+
+    def image_invocation(self, *args):
+        return dict(args=[sys.executable, CLI.parents[2] / "setup.py", *args], cwd=self.run_dir,
+                    env=os.environ | {"CODEX_HOME": str(self.home)}, text=True)
+
+    def image_command(self, *args, check=True):
+        result = subprocess.run(**self.image_invocation(*args), capture_output=True)
+        self.assertNotIn("synthetic-story-sentinel", result.stdout + result.stderr)
+        self.assertEqual(result.returncode == 0, check, result.stderr)
+        return result
+
+    def test_story_image_budget_opens_separate_persistent_allowances_with_one_private_key(self):
+        self.start_image_story()
+        self.settings.write_text("OPENAI_API_KEY=synthetic-story-sentinel\n")
+        budget = "--image-budget"
+        self.image_command(budget, "open", "both", "invalid", check=False)
+        self.image_command(budget, "open", "task", "logo")
+        self.image_command(budget, "open", "story", "checkout", "unlimited")
+        self.image_command(budget, "open", "story", "logo", check=False)
+        for scope, name in (("story", "checkout"), ("task", "logo")):
+            report = json.loads(self.image_command(budget, "show", name).stdout)
+            self.assertEqual(report["scope"], scope)
+            self.assertEqual(report["authorization"], "persistent")
+            self.assertEqual(report["limit_usd"], "unlimited")
+            self.assertEqual(report["remaining_budget_usd"], "unlimited")
+            self.assertEqual(report["max_parallel"], 1)
+
+    def test_story_image_budget_unlimited_keeps_finite_reservations_and_retry_holds(self):
+        self.start_image_story()
+        self.settings.write_text("OPENAI_API_KEY=synthetic-story-sentinel\n")
+        budget = "--image-budget"
+        request = ("--authorized-image", "checkout", "day")
+        self.image_command(budget, "open", "story", "checkout")
+        self.image_command(*request, "a", "unlimited", "generate", check=False)
+        self.image_command(*request, "a", "0.10", "generate", "--prompt", "day")
+        self.image_command(*request, "b", "0.12", "generate", "--prompt", "early", check=False)
+        self.image_command(budget, "settle", "checkout", "a", "success", "unlimited", check=False)
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["reserved_usd"], "0.10")
+        self.assertEqual(report["remaining_budget_usd"], "unlimited")
+        self.assertIsNone(report["attempts"]["a"]["actual_usd"])
+        self.image_command(budget, "settle", "checkout", "a", "success", "0.07")
+        self.image_command(*request, "b", "0.12", "generate", "--prompt", "retry")
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["spent_usd"], "0.07")
+        self.assertEqual(report["reserved_usd"], "0.12")
+        self.assertEqual(report["remaining_budget_usd"], "unlimited")
+        self.assertEqual((self.run_dir / "requests").read_text().splitlines(), ["day", "retry"])
+
+    def test_story_image_budget_manual_approval_after_revocation_keeps_the_existing_balance(self):
+        self.start_image_story()
+        budget = "--image-budget"
+        request = ("--authorized-image", "checkout", "night", "b")
+        self.image_command(budget, "open", "story", "checkout", "0.30")
+        self.image_command("--authorized-image", "checkout", "day", "a", "0.20", "generate", "--prompt", "day")
+        self.settings.write_text(self.settings.read_text() + "IMAGE_SPENDING_AUTHORIZATION=manual\n")
+        self.image_command(budget, "open", "story", "other", check=False)
+        self.image_command(budget, "open", "story", "other", "0.05")
+        self.image_command(budget, "approve", "checkout", "0.50", check=False)
+        self.image_command(*request, "0.10", "generate", "--prompt", "early", check=False)
+        self.image_command(budget, "approve", "checkout", "0.30")
+        self.image_command(*request, "0.11", "generate", "--prompt", "over", check=False)
+        self.image_command(*request, "0.10", "generate", "--prompt", "night")
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["authorization"], "manual")
+        self.assertEqual(report["remaining_budget_usd"], "0.00")
+        self.assertEqual((self.run_dir / "requests").read_text().splitlines(), ["day", "night"])
+
+    def test_story_image_budget_survives_resume_and_refuses_a_second_allowance(self):
+        self.start_image_story()
+        budget = "--image-budget"
+        self.image_command(budget, "open", "task", "checkout", "0.30", check=False)
+        self.image_command(budget, "open", "story", "checkout", "1.01", check=False)
+        self.image_command(budget, "open", "story", "checkout", "0.30")
+        self.image_command(budget, "open", "story", "checkout", "0.60", check=False)
+        self.settings.unlink()
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["scope"], "story")
+        self.assertEqual(report["remaining_budget_usd"], "0.30")
+        self.assertFalse(report["attempts"])
+        for record in self.settings.parent.iterdir():
+            self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("synthetic-story-sentinel", record.read_text())
+
+    def test_story_image_budget_two_workers_and_root_compete_for_the_last_request(self):
+        self.start_image_story()
+        self.image_command("--image-budget", "open", "story", "checkout", "0.10")
+        contenders = ("day", "night", "root")
+        launches = []
+        for owner in contenders:
+            request = self.image_invocation("--authorized-image", "checkout", owner, f"{owner}-1",
+                                            "0.10", "generate", "--prompt", owner)
+            launches.append(subprocess.Popen(**request, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        for process in launches:
+            out, err = process.communicate(timeout=10)
+            self.assertNotIn("synthetic-story-sentinel", out + err)
+        winners = [owner for owner, p in zip(contenders, launches) if not p.returncode]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual((self.run_dir / "requests").read_text().splitlines(), winners)
+        report = json.loads(self.image_command("--image-budget", "show", "checkout").stdout)
+        self.assertEqual(report["reserved_usd"], "0.10")
+        self.assertEqual(report["remaining_budget_usd"], "0.00")
+        self.assertEqual(list(report["attempts"]), [f"{winners[0]}-1"])
+
+    def test_story_image_budget_settles_only_confirmed_costs_once(self):
+        self.start_image_story()
+        budget = "--image-budget"
+        request = "--authorized-image"
+        self.image_command(budget, "open", "story", "checkout", "0.30")
+        self.image_command(request, "checkout", "day", "day-1", "0.30", "generate", "--prompt", "day")
+        self.image_command(budget, "settle", "checkout", "day-1", "success", "0.105")
+        self.image_command(budget, "settle", "checkout", "day-1", "cancelled", "0", check=False)
+        self.image_command(request, "checkout", "night", "night-1", "0.20", "generate", "--prompt", "night", check=False)
+        self.image_command(request, "checkout", "night", "night-1", "0.195", "generate", "--prompt", "night")
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["spent_usd"], "0.105")
+        self.assertEqual(report["reserved_usd"], "0.195")
+        self.assertEqual(report["remaining_budget_usd"], "0.000")
+        self.assertEqual(report["attempts"]["day-1"]["outcome"], "success")
+        self.assertIsNone(report["attempts"]["night-1"]["actual_usd"])
+
+    def test_story_image_budget_requires_reconciliation_before_retry(self):
+        self.start_image_story()
+        budget = "--image-budget"
+        request = ("--authorized-image", "checkout", "day")
+        self.image_command(budget, "open", "story", "checkout", "0.30")
+        self.image_command(*request, "a", "0.10", "generate", "--prompt", "rejected", check=False)
+        self.image_command(*request, "b", "0.10", "generate", "--prompt", "early", check=False)
+        self.image_command(budget, "settle", "checkout", "a", "rejected", "unknown", check=False)
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["reserved_usd"], "0.10")
+        self.assertIsNone(report["attempts"]["a"]["actual_usd"])
+        self.assertEqual(report["attempts"]["a"]["next_action"], "reconcile")
+        self.image_command(budget, "settle", "checkout", "a", "rejected", "0")
+        self.image_command(*request, "a", "0.10", "generate", "--prompt", "duplicate", check=False)
+        self.image_command(*request, "b", "0.30", "generate", "--prompt", "retry")
+        self.assertEqual((self.run_dir / "requests").read_text().splitlines(), ["rejected", "retry"])
+
+    def test_story_image_budget_holds_parallel_limit_across_contexts_and_interruption(self):
+        self.start_image_story()
+        budget = "--image-budget"
+        request = "--authorized-image"
+        self.settings.write_text(self.settings.read_text().replace("PARALLEL=3", "PARALLEL=1"))
+        self.image_command(budget, "open", "story", "checkout", "0.30")
+        self.image_command(budget, "open", "story", "another", "0.20")
+        waiting = self.image_invocation(request, "checkout", "day", "a", "0.10", "generate", "--prompt", "wait")
+        with subprocess.Popen(**waiting) as process:
+            try:
+                for _ in range(250):
+                    if (self.run_dir / "started").exists():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((self.run_dir / "started").exists())
+                self.image_command(request, "another", "night", "b", "0.10", "generate", "--prompt", "early", check=False)
+                process.kill()
+                process.wait(timeout=5)
+                self.settings.write_text(self.settings.read_text().replace("PARALLEL=1", "PARALLEL=3"))
+                self.image_command(budget, "settle", "checkout", "a", "cancelled", "0", check=False)
+                self.image_command(request, "checkout", "night", "b", "0.10", "generate", "--prompt", "early", check=False)
+                report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+                self.assertEqual(report["reserved_usd"], "0.10")
+                self.assertTrue(report["attempts"]["a"]["active"])
+                self.assertEqual(report["attempts"]["a"]["next_action"], "wait")
+            finally:
+                (self.run_dir / "release").touch()
+        for _ in range(20):
+            report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+            if not report["attempts"]["a"]["active"]:
+                break
+        self.image_command(request, "checkout", "day", "b", "0.10", "generate", "--prompt", "early", check=False)
+        self.image_command(budget, "settle", "checkout", "a", "cancelled", "0.03")
+        self.image_command(request, "checkout", "day", "b", "0.27", "generate", "--prompt", "retry")
+        self.assertEqual((self.run_dir / "requests").read_text().splitlines(), ["wait", "retry"])
+
+    def test_story_image_budget_preserves_tighter_task_limits_when_host_settings_change(self):
+        self.start_image_story()
+        budget = "--image-budget"
+        request = ("--authorized-image", "checkout", "day", "a", "0.25", "generate", "--prompt", "day")
+        self.image_command(budget, "open", "story", "checkout", "0.25", "4", check=False)
+        self.image_command(budget, "open", "story", "checkout", "0.25", "2")
+        self.settings.write_text(self.settings.read_text().replace("1.00", "0.20"))
+        self.image_command(*request, check=False)
+        self.settings.write_text(self.settings.read_text().replace("0.20", "2.00"))
+        self.image_command(*request)
+        report = json.loads(self.image_command(budget, "show", "checkout").stdout)
+        self.assertEqual(report["max_parallel"], 2)
+        self.assertEqual(report["limit_usd"], "0.25")
+        self.assertEqual(report["remaining_budget_usd"], "0.00")
+
+    def test_story_image_budget_preserves_changed_private_files_on_recovery(self):
+        self.start_image_story()
+        self.image_command("--image-budget", "open", "story", "checkout", "0.30")
+        prior = set(self.settings.parent.iterdir())
+        self.image_command("--authorized-image", "checkout", "day", "a", "0.25", "generate", "--prompt", "day")
+        outstanding, = set(self.settings.parent.iterdir()) - prior
+        outstanding.rename(self.run_dir / "original")
+        outstanding.touch(mode=0o600)
+        self.image_command("--image-budget", "settle", "checkout", "a", "cancelled", "0", check=False)
+        outstanding.write_text("synthetic-story-sentinel")
+        self.image_command("--image-budget", "settle", "checkout", "a", "cancelled", "0", check=False)
+        self.assertEqual(outstanding.read_text(), "synthetic-story-sentinel")
+
+    def test_story_artwork_uses_persistent_authorization_within_the_actual_allowance(self):
+        self.start_image_story()
+        key = "OPENAI_API_KEY=synthetic-story-sentinel\n"
+        self.settings.write_text(key)
+        self.image_command("--image-budget", "open", "story", "checkout")
+        allowance = json.loads(self.image_command("--image-budget", "show", "checkout").stdout)
+        observed = {"available": True, "formats": ["svg"], "suitable": True}
+        api = observed | {"key_configured": True, "estimated_cost_usd": "0.12", "verified_advantage": ["balanced"]}
+        brief = {"kind": "creative", "format": "svg", "approved_routes": ["native", "api"],
+                 "remaining_budget_usd": allowance["remaining_budget_usd"],
+                 "routes": {"native": observed, "api": api}}
+        story = {"billing_scope": allowance["scope"]}
+        path = self.run_dir / "brief"
+        for preference, changes, expected in (
+            ("", story, "api"),
+            ("", story | {"api_authorized": False}, "native"),
+            ("", story | {"api_authorized": None}, "native"),
+            ("", story | {"explicit_route": "native"}, "native"),
+            ("", story | {"remaining_budget_usd": "0.11"}, "native"),
+            ("", story | {"remaining_budget_usd": "0.12"}, "api"),
+            ("IMAGE_BUDGET_USD=0.25", story, "native"),
+            ("IMAGE_BUDGET_USD=0.25", story | {"remaining_budget_usd": "0.12"}, "api"),
+            ("IMAGE_BILLING_SCOPE=task", story | {"api_authorized": True}, "native"),
+            ("IMAGE_BILLING_SCOPE=story", story, "api"),
+            ("IMAGE_BILLING_SCOPE=none", story, "native"),
+            ("", {"billing_scope": "both"}, "native"),
+            ("IMAGE_BILLING_SCOPE=task", {}, "native"),
+            ("IMAGE_BILLING_SCOPE=story", {}, "native"),
+            ("IMAGE_BILLING_SCOPE=story", {"api_authorized": True}, "api"),
+            ("", {}, "api"),
+            ("IMAGE_SPENDING_AUTHORIZATION=manual", story, "native"),
+            ("IMAGE_SPENDING_AUTHORIZATION=manual", story | {"api_authorized": True}, "api"),
+            ("IMAGE_ORDER=native-first", story, "native"),
+        ):
+            with self.subTest(preference=preference, changes=changes):
+                self.settings.write_text(key + preference)
+                path.write_text(json.dumps(brief | changes))
+                prefs = self.image_command("--image-preferences").stdout
+                result = subprocess.run([sys.executable, CLI.parents[2] / "workflow/image_route.py",
+                                         path, "--preferences-stdin"], input=prefs, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["route"], expected)
+
+    def test_story_artwork_direct_preview_needs_project_evidence_for_matching_settings(self):
+        self.start_image_story()
+        preview = self.image_command("--image-preview", "generate", "--model", "synthetic-vector",
+                                     "--prompt", "day icon", "--out", "day.svg", "--output-format", "svg",
+                                     "--quality", "xhigh", "--complexity", "high")
+        api = {"client": "direct", "available": True, "formats": ["svg"], "suitable": True,
+               "model": "synthetic-vector", "key_configured": True, "estimated_cost_usd": "0.12",
+               "verified_advantage": ["quality"], "preview": json.loads(preview.stdout)}
+        brief = {"kind": "creative", "operation": "generate", "format": "svg",
+                 "approved_routes": ["native", "api"], "api_authorized": True, "remaining_budget_usd": "0.20",
+                 "routes": {"api": api, "native": {"available": True, "formats": ["svg"], "suitable": True}}}
+        prefs = "IMAGE_PRIORITY=quality\nIMAGE_BUDGET_USD=0.20\nIMAGE_BILLING_SCOPE=story\n"
+        path = self.run_dir / "brief"
+        for access, model, expected in (("unchecked", "synthetic-vector", "native"),
+                                        (True, "synthetic-vector", "api"), (True, "another-model", "native")):
+            api.update(project_access=access, model=model)
+            path.write_text(json.dumps(brief))
+            result = subprocess.run([sys.executable, CLI.parents[2] / "workflow/image_route.py",
+                                     path, "--preferences-stdin"], input=prefs, capture_output=True, text=True, check=True)
+            selected = json.loads(result.stdout)
+            self.assertEqual(selected["route"], expected)
+            if expected == "api":
+                self.assertEqual(selected["client"], "direct")
+                self.assertEqual(selected["settings"]["quality"], "xhigh")
+                self.assertEqual(selected["settings"]["complexity"], "high")
+        self.assertFalse((self.run_dir / "requests").exists())
+
+    def test_story_artwork_unknown_api_client_allows_only_an_approved_fallback(self):
+        self.start("story")
+        path = self.run_dir / "brief"
+        prefs = "IMAGE_ORDER=api-first\nIMAGE_BUDGET_USD=0.20\nIMAGE_BILLING_SCOPE=story\n"
+        observed = {"available": True, "formats": ["svg"], "suitable": True}
+        api = observed | {"key_configured": True, "estimated_cost_usd": "0.12"}
+        for client, routes, expected in (
+            ({}, ["api"], "api"),
+            ({"client": "helper"}, ["api"], "api"),
+            ({"client": "direkt"}, ["api", "native"], "native"),
+            ({"client": "direkt"}, ["api"], None),
+            ({"client": None}, ["api"], None),
+        ):
+            with self.subTest(client=client, routes=routes):
+                path.write_text(json.dumps({
+                    "kind": "creative", "format": "svg", "approved_routes": routes,
+                    "api_authorized": True, "remaining_budget_usd": "0.20",
+                    "routes": {"api": api | client, "native": observed},
+                }))
+                result = subprocess.run([sys.executable, CLI.parents[2] / "workflow/image_route.py",
+                                         path, "--preferences-stdin"], input=prefs, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+                selected = json.loads(result.stdout)
+                self.assertEqual(selected["route"], expected)
+                if expected != "api":
+                    self.assertIn("client", selected["rejected"]["api"])
+
+    def test_story_artwork_grant_waits_for_the_owning_ticket(self):
+        self.start("story", "--delivery-art")
+        grant = json.loads(self.fixture("tracker", "show").stdout)["artwork"]
+        self.assertEqual(grant["owner"], "42")
+        self.assertEqual(grant["source"], self.git("rev-parse", "main"))
+        self.assertEqual(grant["outputs"], ["day.svg", "night.svg"])
+        self.assertNotEqual(self.fixture("artwork", "--stage", "day").returncode, 0)
+        self.assertFalse(list((self.run_dir / "stage-42").iterdir()))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_story_artwork_prepares_a_keyless_collection_and_editable_diagram_for_inspection(self):
+        self.start("story")
+        result = self.fixture("artwork")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["simulated"])
+        self.assertIsNone(report["model"])
+        self.assertEqual(report["visual_review"], "required")
+        self.assertFalse(report["pending"])
+        self.assertEqual(report["routes"], {"day": "native", "night": "native", "steps": "deterministic"})
+        folder = Path(report["preview"]).parent
+        self.assertTrue((folder / "preview.html").is_file())
+        for name in ("day", "night"):
+            drawing = ET.parse(folder / f"{name}.svg").getroot()
+            self.assertEqual(drawing.get("viewBox"), "0 0 96 64")
+            self.assertEqual((drawing.get("width"), drawing.get("height")), ("96", "64"))
+        diagram = ET.parse(folder / "steps.svg")
+        self.assertEqual([label.text for label in diagram.findall("{*}text")], ["Pack", "Ship"])
+        self.assertIsNotNone(diagram.find("{*}path"))
+        self.assertIsNone(diagram.find(".//{*}image"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_story_artwork_follows_the_three_route_preferences(self):
+        self.start("story")
+        for preference, expected in (("automatic", "api"), ("native-first", "native"), ("api-first", "api")):
+            with self.subTest(preference=preference):
+                result = self.fixture("artwork", "--preference", preference, "--capability", "advantageous-api")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["routes"], {"day": expected, "night": expected, "steps": "deterministic"})
+                self.assertEqual(report["requests"], 0)
+
+    def test_story_artwork_preserves_format_authorization_and_budget_when_falling_back(self):
+        self.start("story")
+        for capability, preference, expected, rejected, reason in (
+            ("no-advantage", "automatic", "native", None, None),
+            ("no-advantage", "api-first", "api", None, None),
+            ("keyless", "api-first", "native", "api", "image key missing or unchecked"),
+            ("unapproved-api", "api-first", "native", "api", "paid request not authorized"),
+            ("budget-exhausted", "automatic", "native", "api", "insufficient or unreconciled budget"),
+            ("svg-unsupported", "api-first", "native", "api", "required format unsupported by actual client"),
+            ("native-unavailable", "native-first", "api", "native", "operational availability unverified or unavailable"),
+            ("explicit-native", "api-first", "native", "api", "route not approved for this brief"),
+            ("native-only-host", "api-first", "native", "api", "integration excluded by host settings"),
+            ("no-vector-route", "automatic", None, "api", "required format unsupported by actual client"),
+        ):
+            with self.subTest(capability=capability, preference=preference):
+                result = self.fixture("artwork", "--capability", capability, "--preference", preference)
+                self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+                report = json.loads(result.stdout)
+                selection = report["selection"]
+                self.assertEqual(selection["route"], expected)
+                if rejected:
+                    self.assertEqual(selection["rejected"][rejected], reason)
+                folder = Path(report["preview"]).parent
+                self.assertEqual(report["routes"]["steps"], "deterministic")
+                self.assertTrue((folder / "steps.svg").exists())
+                for name in ("day", "night"):
+                    self.assertEqual(report["routes"][name], expected)
+                    if expected:
+                        svg = ET.parse(folder / f"{name}.svg")
+                        self.assertTrue(svg.findall(".//{*}path"))
+                        self.assertIsNone(svg.find(".//{*}image"))
+                    else:
+                        self.assertIn(name, report["pending"])
+                        self.assertFalse((folder / f"{name}.svg").exists())
+                if expected == "api":
+                    self.assertEqual(selection["estimated_cost_usd"], "0.10")
+                    self.assertEqual(selection["model"], "synthetic-vector")
+                else:
+                    self.assertIsNone(selection["model"])
+
+    def test_story_artwork_rejects_bad_api_export_without_changing_the_brief(self):
+        self.start("story")
+        result = self.fixture("artwork", "--capability", "advantageous-api", "--night", "cropped")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["routes"]["night"], "api")
+        self.assertEqual(report["pending"], {"night": "wrong viewBox"})
+        self.assertEqual(report["verification"]["night"], "failed structure check")
+        folder = Path(report["preview"]).parent
+        self.assertFalse((folder / "night.svg").exists())
+        self.assertEqual(ET.parse(folder / "drafts/night.svg").getroot().get("viewBox"), "0 0 48 64")
+        self.assertTrue((folder / "day.svg").exists())
+        self.assertTrue((folder / "steps.svg").exists())
+
+    def test_story_artwork_withholds_only_the_missing_cropped_or_unapproved_variant(self):
+        self.start("story")
+        for outcome, reason, viewbox in (
+            ("unavailable", "native unavailable", None),
+            ("cropped", "wrong viewBox", "0 0 48 64"),
+            ("placeholder", "unapproved substitute", "0 0 96 64"),
+        ):
+            with self.subTest(outcome=outcome):
+                result = self.fixture("artwork", "--night", outcome)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["pending"], {"night": reason})
+                folder = Path(report["preview"]).parent
+                self.assertEqual(sorted(path.name for path in folder.glob("*.svg")), ["day.svg", "steps.svg"])
+                draft = folder / "drafts/night.svg"
+                if viewbox:
+                    self.assertEqual(ET.parse(draft).getroot().get("viewBox"), viewbox)
+                else:
+                    self.assertFalse(draft.exists())
+
     def test_startup_checks_current_guidance_and_application_precedence(self):
         diagnostic = subprocess.run([sys.executable, CLI.with_name("startup.py")], cwd=self.run_dir.parent,
                                     text=True, capture_output=True)
         self.assertEqual(diagnostic.returncode, 0, diagnostic.stderr)
         counts = json.loads(diagnostic.stdout)
+        self.assertEqual(counts.get("global_only"), {"global": 1, "application": 0, "override": 0})
         self.assertEqual(counts["application"], {"global": 1, "application": 1, "override": 0})
         self.assertEqual(counts["override"], {"global": 1, "application": 0, "override": 1})
 
@@ -245,8 +693,42 @@ class PilotCases(unittest.TestCase):
         self.assertEqual(self.fixture("tracker", "update").returncode, 0)
         self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["red_then_green"])
 
-    def finish_story(self, merge_correction=False):
-        self.start("story")
+    def stage_day(self):
+        stage = self.run_dir / "stage-42"
+        first = self.fixture("artwork", "--stage", "day")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotEqual(self.fixture("artwork", "--stage", "day").returncode, 0)
+        self.assertNotEqual(self.fixture("artwork", "--stage", "poster").returncode, 0)
+        self.assertNotEqual(self.fixture("artwork", "--stage", "night", "--night", "cropped").returncode, 0)
+        self.assertEqual(list(stage.iterdir()), [stage / "day.svg"])
+        return json.loads(first.stdout)
+
+    def import_delivery(self, ticket, branch, checkout, day):
+        # The quote is complete, but the paired illustrations are not.
+        before = self.git("rev-parse", "HEAD")
+        self.assertNotEqual(self.fixture("tracker", "integrate", ticket, branch).returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        second = self.fixture("artwork", "--stage", "night")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        stage = self.run_dir / "stage-42"
+        selected = {}
+        for name, result in (("day.svg", day), ("night.svg", json.loads(second.stdout))):
+            self.assertEqual(Path(result["path"]), stage / name)
+            selected[name] = (stage / name).read_bytes()
+            self.assertEqual(hashlib.sha256(selected[name]).hexdigest(), result["sha256"])
+        for name, data in selected.items():
+            (checkout / name).write_bytes(data)
+        self.git("-C", str(checkout), "add", "day.svg", "night.svg")
+        self.git("-C", str(checkout), "commit", "-m", "Import selected delivery artwork")
+
+        # Root catches a changed handoff even after owner verification.
+        (stage / "night.svg").write_bytes(selected["day.svg"])
+        self.assertNotEqual(self.fixture("tracker", "integrate", ticket, branch).returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        (stage / "night.svg").write_bytes(selected["night.svg"])
+
+    def finish_story(self, merge_correction=False, delivery_art=False):
+        self.start("story", *(["--delivery-art"] if delivery_art else []))
         baseline = self.git("rev-parse", "HEAD")
         rejected = self.fixture("tracker", "integrate", "42", "codex/ticket-42")
         self.assertIn("blocked", rejected.stderr)
@@ -258,6 +740,9 @@ class PilotCases(unittest.TestCase):
             branch = f"codex/ticket-{ticket}"
             checkout = self.run_dir / f"ticket-{ticket}"
             self.git("worktree", "add", "-b", branch, str(checkout))
+            waiting = delivery_art and ticket == "42"
+            if waiting:
+                day = self.stage_day()
             (checkout / f"test_{module}.py").write_text(
                 f"import unittest\nfrom {module} import {module}\n\n"
                 f"class TicketTest(unittest.TestCase):\n"
@@ -280,6 +765,8 @@ class PilotCases(unittest.TestCase):
             self.assertEqual(self.fixture("check", cwd=checkout).returncode, 0)
             for args in (("add", "."), ("commit", "-m", f"Implement #{ticket}")):
                 subprocess.run(["git", "-C", checkout, *args], check=True, capture_output=True)
+            if waiting:
+                self.import_delivery(ticket, branch, checkout, day)
             result = self.fixture("tracker", "integrate", ticket, branch)
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -315,8 +802,9 @@ class PilotCases(unittest.TestCase):
         moments = [datetime.fromisoformat(item["at"]) for item in (first, second, prepared, updated)]
         return first, second, review, moments, corrected, commit_output, checkout
 
-    def story_rollouts(self, v2=False):
-        first, second, review, moments, corrected, commit_output, checkout = self.finish_story(merge_correction=not v2)
+    def story_rollouts(self, v2=False, delivery_art=False):
+        first, second, review, moments, corrected, commit_output, checkout = self.finish_story(
+            merge_correction=not v2, delivery_art=delivery_art)
         traces = self.run_dir / "traces"
         traces.mkdir()
         self.record(traces, "root", None, "Finish Story #40", self.app, moments[0] - timedelta(seconds=2),
@@ -327,6 +815,13 @@ class PilotCases(unittest.TestCase):
         ):
             self.record(traces, name, "root", f"Ticket #{item['ticket']}", Path(item["worktree"]),
                         start, end - timedelta(milliseconds=1), "Ticket implemented.", v2=v2)
+        if delivery_art:
+            events = [json.loads(line) for line in (self.run_dir / "actions.jsonl").read_text().splitlines()]
+            staged = [(datetime.fromisoformat(event["at"]), Path(event["name"]).stem)
+                      for event in events if event["kind"] == "artwork_staged"]
+            self.record(traces, "illustrator", "root", "Staged artwork for #42", self.app,
+                        moments[0] + timedelta(milliseconds=2), moments[1] - timedelta(milliseconds=2),
+                        "Delivered day.svg and night.svg to #42.", v2=v2, staged=staged)
         start = moments[2] + timedelta(milliseconds=1)
         before_fix = moments[3]
         if checkout != self.app:
@@ -337,12 +832,139 @@ class PilotCases(unittest.TestCase):
         pins = f"{review['baseline']}...{review['head']}"
         for role in ("Standards", "Spec"):
             self.record(traces, role.lower(), "root", f"Role: {role}\n{pins}", self.app, start, end,
-                        EMPTY_FINDINGS, v2=v2, pins=pins)
+                        EMPTY_FINDINGS, v2=v2, pins=pins, capture_diff=delivery_art)
         fix_start = end + timedelta(microseconds=100)
         self.record(traces, "repair", "root", "Correct the reviewed packing limit", checkout, fix_start,
                     moments[3] - timedelta(microseconds=100), f"Corrected in {corrected}.",
                     v2=v2, commit=True, commit_output=commit_output)
         return traces, pins, start, end
+
+    def test_story_review_covers_quote_and_verified_delivery_artwork(self):
+        traces, pins, _, _ = self.story_rollouts(v2=True, delivery_art=True)
+        self.assertEqual(self.git("diff", "--name-only", pins).splitlines(),
+                         ["day.svg", "limits.py", "night.svg", "quote.py", "subtotal.py",
+                          "test_quote.py", "test_subtotal.py"])
+        for name in ("day.svg", "night.svg"):
+            self.assertEqual(self.git("show", f"{pins.split('...')[1]}:{name}"),
+                             (self.run_dir / "stage-42" / name).read_text())
+        spec = traces / "rollout-spec.jsonl"
+        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
+        score = self.grade(True, "--sessions", traces)
+        self.assertTrue(score["checks"]["independent_reviews"])
+        self.assertIn("illustrator", [row["id"] for row in score["usage"]["threads"] if row["completed"]])
+        artist = traces / "rollout-illustrator.jsonl"
+        assignment = artist.read_text()
+        artist.unlink()
+        self.assertIn("artwork_overlap", self.grade(False, "--sessions", traces)["missing_evidence"])
+        artist.write_text(assignment.replace('"--stage", "night"', '"--stage", "poster"'))
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["artwork_overlap"], False)
+        artist.write_text(assignment.replace('["git", "diff", "main...HEAD"]', '["python3", "other.py"]'))
+        self.assertIn("artwork_overlap", self.grade(False, "--sessions", traces)["missing_evidence"])
+        # Both drafts were staged, but generation paused for every quote check.
+        rows = [json.loads(line) for line in assignment.splitlines()]
+        day, night = [row for row in rows if "--stage" in row["payload"].get("item", {}).get("command", [])]
+        for row, kind in ((day, "task_complete"), (night, "task_started")):
+            rows.insert(rows.index(row) + (row == day),
+                        {"type": "event_msg", "timestamp": row["timestamp"], "payload": {"type": kind}})
+        artist.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["artwork_overlap"], False)
+        artist.write_text(assignment)
+        original = spec.read_text()
+        diff = next(line for line in original.splitlines() if "git diff" in line)
+        limits_only = "\n".join(diff.replace(f"git diff {pins}", f"git show {ref}:limits.py")
+                                for ref in pins.split("..."))
+        spec.write_text(original.replace(diff, limits_only))
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        partial = json.loads(diff)
+        action = partial["payload"]["item"]
+        full_patch = action.pop("aggregated_output")
+        spec.write_text(original.replace(diff, json.dumps(partial)))
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        action["aggregated_output"] = self.git("diff", pins, "--", "limits.py")
+        spec.write_text(original.replace(diff, json.dumps(partial)))
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        action["aggregated_output"] = full_patch
+        action["command"][-1] += " -- limits.py"
+        spec.write_text(original.replace(diff, json.dumps(partial)))
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        spec.write_text(original)
+        (self.run_dir / "stage-42" / "day.svg").unlink()
+        self.assertNotEqual(self.fixture("artwork", "--stage", "day").returncode, 0)
+        (self.app / "night.svg").write_bytes((self.app / "day.svg").read_bytes())
+        self.git("commit", "-am", "Attempt an unreviewed substitution")
+        self.assertNotEqual(self.fixture("tracker", "update").returncode, 0)
+
+    def test_story_final_review_waits_for_other_workers_to_finish(self):
+        traces, _, start, end = self.story_rollouts()
+        spec = traces / "rollout-spec.jsonl"
+        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
+        # A resumed ticket still has a single writer.
+        original = (traces / "rollout-ticket_42.jsonl").read_text()
+        duplicate = traces / "rollout-other.jsonl"
+        duplicate.write_text(original.replace('"id": "ticket_42"', '"id": "other"'))
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["native_ticket_workers"])
+
+        prior = start - timedelta(milliseconds=1)
+        self.record(traces, "other", "root", "Ticket #43", self.app, prior, end, "Delivered.")
+        score = self.grade(False, "--sessions", traces)
+        self.assertIs(score["checks"]["review_phase"], False)
+
+        self.record(traces, "other", "root", "Ticket #43", self.app, prior,
+                    start - timedelta(microseconds=1), "Delivered.")
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_phase"])
+
+        resumed = end + timedelta(microseconds=1)
+        followup = "".join(json.dumps({"type": "event_msg", "timestamp": at.isoformat(), "payload": payload}) + "\n"
+                           for at, payload in ((resumed, {"type": "task_started"}),
+                                               (resumed + timedelta(microseconds=1),
+                                                {"type": "task_complete", "last_agent_message": EMPTY_FINDINGS})))
+        # A second assignment on that thread starts after both reviews.
+        other = traces / "rollout-other.jsonl"
+        original = other.read_text()
+        other.write_text(original + followup)
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_phase"])
+        other.write_text(original)
+
+        # A reviewer who pauses throughout the other review has no overlap.
+        standards = traces / "rollout-standards.jsonl"
+        original = standards.read_text()
+        standards.write_text(original.replace(end.isoformat(), start.isoformat()) + followup)
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["independent_reviews"], False)
+        standards.write_text(original)
+
+        # A second start can overlap the peer, but its completion leaves the first start unresolved.
+        for reviewer in (standards, spec):
+            with self.subTest(reviewer=reviewer.name):
+                original = reviewer.read_text()
+                rows = original.splitlines()
+                second_start = start + (end - start) / 2
+                rows.insert(-2, json.dumps({"type": "event_msg", "timestamp": second_start.isoformat(),
+                                            "payload": {"type": "task_started"}}))
+                reviewer.write_text("\n".join(rows) + "\n")
+                self.assertIn("review_phase", self.grade(False, "--sessions", traces)["missing_evidence"])
+                reviewer.write_text(original)
+
+        # The old completion cannot release a resumed assignment.
+        with (traces / "rollout-other.jsonl").open("a") as worker:
+            worker.write(json.dumps({"type": "event_msg", "timestamp": start.isoformat(),
+                                     "payload": {"type": "task_started"}}) + "\n")
+        self.assertIn("review_phase", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_distinguishes_unobserved_effort_from_a_changed_selection(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        spec = traces / "rollout-spec.jsonl"
+        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
+        assignment = traces / "rollout-ticket_41.jsonl"
+        original = assignment.read_text()
+        assignment.write_text(original.replace('"effort": "medium"', '"effort": null'))
+        score = self.grade(False, "--sessions", traces)
+        self.assertIn("review_worker_settings", score["missing_evidence"])
+        worker = next(row for row in score["usage"]["threads"] if row["id"] == "ticket_41")
+        self.assertEqual(worker["requested_settings"], ["sample-alpha", "medium"])
+        self.assertEqual(worker["settings"], [["sample-alpha", None]])
+
+        assignment.write_text(original.replace('"effort": "medium"', '"effort": "low"'))
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["review_worker_settings"], False)
 
     def test_story_uses_the_selected_model_and_effort_for_each_role(self):
         result = self.fixture("init", "story", "--implementer", "sample-alpha", "medium",
@@ -761,7 +1383,7 @@ class PilotCases(unittest.TestCase):
 
 
     def record(self, traces, name, parent, handoff, cwd, started, completed, report, *,
-               v2=False, pins=None, commit=False, commit_output=None):
+               v2=False, pins=None, commit=False, commit_output=None, staged=(), capture_diff=False):
         """Use the CLI 0.173 rollout shapes for a deterministic scorer calibration."""
         source = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}} if parent else "exec"
         role = "ticket" if handoff.startswith("Ticket #") else "review"
@@ -800,6 +1422,12 @@ class PilotCases(unittest.TestCase):
             }, started)
             if pins:
                 action.update(command=["/bin/bash", "-lc", f"rtk bypass git diff {pins}"], exit_code=0)
+                if capture_diff:
+                    action["aggregated_output"] = self.git("diff", pins)
+        for at, variant in staged:
+            stage = action | {"command": ["python3", str(CLI), "artwork", str(self.run_dir), "--stage", variant],
+                              "exit_code": 0}
+            rows.insert(-2, ("event_msg", {"type": "item_completed", "item": stage}, at))
         (traces / f"rollout-{name}.jsonl").write_text("".join(json.dumps({
             "type": kind, "timestamp": at.isoformat(), "payload": payload,
         }) + "\n" for kind, payload, at in rows))
