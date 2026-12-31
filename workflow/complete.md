@@ -1,6 +1,6 @@
 # Complete accepted work through a verified merge
 
-Use this phase after [execution and review](execute.md) and any [approved QA amendments](qa.md). Matt remains the coordinator and sole shared issue/PR writer. Applicable user instructions and project merge, review, and acceptance requirements take precedence.
+Use this phase after [execution and review](execute.md) and any [approved QA amendments](qa.md). Root remains the sole shared issue/PR writer. Applicable user instructions and project merge, review, and acceptance requirements take precedence.
 
 ## Distinguish the delivery states
 
@@ -21,12 +21,12 @@ Read the current PR and relevant issue/review evidence before a merge mutation. 
 1. The repository, target branch, head branch, current head commit, and selected original issues match the approved work. The same integration PR is still open and contains the accepted result; preserve exclusions and partial selection.
 2. The user's acceptance covers that current result, including the latest approved QA round. Link its source. If later changes affect acceptance, obtain the needed acceptance for those changes.
 3. A separate user authorization covers this final merge in this repository and target branch at the applicable revision/scope. Preserve an existing applicable grant; do not request it again. Routine spec execution, amendment approval, readiness, and acceptance do not imply that grant. Merge authorization does not authorize release or deployment.
-4. The project's existing required checks, reviews, branch rules, and target acceptance evidence are satisfied for the current PR revision. Inspect the actual results and unresolved findings. New changes require affected checks and review, plus any renewed acceptance or authorization their scope requires. [Verification ownership and cadence](execute.md#verification-ownership-and-cadence)
+4. The project's existing required checks, reviews, branch rules, and target acceptance evidence are satisfied for the current PR revision. Inspect the actual results and unresolved findings. For new changes apply the [review and reassessment procedure](execute.md#review-and-one-pr) and affected checks, plus any renewed acceptance or authorization their scope requires. [Verification ownership and cadence](execute.md#verification-ownership-and-cadence)
 5. Closing references and expected issue completion match project conventions. Include only fully completed selected original issues; a subset of a parent specification must not close or claim completion of that parent.
 
 If acceptance, authorization or required evidence is missing, use the existing PR to record the current revision, exact blocker, resolver and one next action. For example, record `accepted, awaiting merge authorization` with the applicable head SHA and the approval needed. Obtain approval only for the concrete accepted PR and remaining action.
 
-When all conditions hold, perform the authorized merge using the project's existing method and controls. Check that the head still matches the reviewed revision at the mutation boundary; use a revision guard when the available merge interface supports it. If state changed, reconcile it and satisfy the affected requirements before proceeding. Do not bypass project rules or infer success from a command's exit status.
+When all conditions hold, perform the authorized merge using the project's existing method and controls. Check that the head still matches the accepted and verified revision at the mutation boundary; use a revision guard when the available merge interface supports it. If state changed, reconcile it and satisfy the affected requirements before proceeding. Do not bypass project rules or infer success from a command's exit status.
 
 ## Verify GitHub completion
 

@@ -14,19 +14,6 @@
 !/setup.py
 /*/
 
-!/chat-project/
-/chat-project/*
-!/chat-project/ENGINEERING_PLAYBOOK.md
-!/chat-project/NEW_PROJECT_KICKOFF.md
-!/chat-project/PROJECT_INSTRUCTIONS.md
-!/chat-project/README_START_HERE.md
-!/chat-project/en/
-/chat-project/en/*
-!/chat-project/en/ENGINEERING_PLAYBOOK.md
-!/chat-project/en/NEW_PROJECT_KICKOFF.md
-!/chat-project/en/PROJECT_INSTRUCTIONS.md
-!/chat-project/en/README_START_HERE.md
-
 !/docs/
 /docs/*
 !/docs/adr/
@@ -53,7 +40,6 @@
 !/workflow/IDENTITY.md
 !/workflow/README.md
 !/workflow/SOUL.md
-!/workflow/chat-project.md
 !/workflow/complete.md
 !/workflow/execute.md
 !/workflow/graphify-version.txt

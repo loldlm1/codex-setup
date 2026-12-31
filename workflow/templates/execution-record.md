@@ -1,14 +1,12 @@
 # Example handoff for an existing ticket or PR
 
-Use the details needed to resume the work. Link scope, approvals and prior checks where they already appear in the spec, tracker, PR or Git history. Workers give the behavior, command and outcome in their handoff. The coordinator updates the existing ticket or PR when others need the information.
+Update one short record. Omit inapplicable fields and link existing evidence.
 
-- Current revision, branch or PR, and accountable owner.
-- Links to the approved scope, material decisions, scoped grants and immutable review baseline where applicable.
-- For delegated work, the applicable limits and supporting observations, outstanding assignments and unused reservations across sessions, and any pending cancellation or exclusive lease. Link the staffing reason, operator pins, requested settings and observable settings or unknowns.
-- Affected behavior, completed checks and outcomes, and outstanding checks. For a live check, include the operation, inputs and relevant environment identity.
-- Blocker and its resolver when work is waiting.
-- One next action.
+- **Scope** — Approved ticket, exclusions, decisions, acceptance criteria and grant sources.
+- **Owner** — Phase, responsible worker, branch/worktree, original review baseline, ticket base, submitted revision and integration tip or PR.
+- **Dispatch** — [Staffing decision](../execute.md#delegate-model-and-reasoning-effort), pins, requested and effective settings, [capacity and grants](../execute.md#helper-grants-and-review-phases), outstanding assignments, unused reservations, leases and [readiness](../readiness.md).
+- **Evidence** — Affected behavior, [checks and outcomes](../execute.md#verification-ownership-and-cadence), required assessments, remaining gaps and [retained paths](../execute.md#handoff-and-deferral).
+- **[Review](../execute.md#review-and-one-pr)** — Separate reports, open findings and links to verified dispositions and checks by round. Record the reassessment decision and reason for the reviewed and corrected revisions. Count rounds separately for each approved [QA amendment](../qa.md).
+- **Next** — Blocker, resolver and one action.
 
-For example, the parser fix is integrated at `<sha>` and its saved-report check passed. The launcher changes at `<other-sha>` still need a wrapper launch on the intended test host. The maintainer is restoring access. Next, run the wrapper at `<other-sha>` when access returns and add the observed result to this ticket. The existing PR links both changes and their original baseline.
-
-Retain a separate artifact only for a project requirement or concrete diagnostic need. [Execution](../execute.md#start-and-record-the-selected-work) and [recovery](../recover.md)
+Example review update. R1 regression from `<base>`. Applying saves in arrival order overwrote newer edits ([rule](../execute.md#examples-of-acceptance-checks)). Standards 1 fixed and Spec 1 fixed at `<sha>` (`<checks>`), one occurrence. Reassess from `<base>` through `<sha>` because the fix moves retry ownership. R2 Spec 1 blocks QA. Retries restored arrival ordering at `<tip>` (`<replay>`). The owner will test reordered retries for this recurrence.

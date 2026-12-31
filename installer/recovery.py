@@ -18,8 +18,8 @@ PENDING_UNINSTALL = "pending-uninstall"
 
 
 def check_storage(state):
-    binary = rtk.backup_path(state.parent, rtk.RTK_PREVIOUS_VERSION)
-    for path in (state / "recovery", state / "legacy-launchers", state / "displaced-guidance", binary.parent):
+    backups = (rtk.backup_path(state.parent, version).parent for version in rtk.RTK_PREVIOUS_VERSIONS)
+    for path in (state / "recovery", state / "legacy-launchers", state / "displaced-guidance", *backups):
         if os.path.lexists(path) and (path.resolve() != path or not path.is_dir()
                                       or path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid()):
             raise ValueError(f"Reconcile unsafe recovery directory {path}. Use a private directory (0700).")
@@ -105,8 +105,7 @@ def check_setting(home, key, old):
         "mcp_servers.graphify.args": ([],),
         "mcp_servers.chrome_devtools": (),
         "mcp_servers.chrome_devtools.env": (),
-        "mcp_servers.chrome_devtools.args": ([], ["-y", "chrome-devtools-mcp@1.10.1", "--headless",
-                                                "--isolated", "--no-usage-statistics"]),
+        "mcp_servers.chrome_devtools.args": ([], codex.CHROME_LEGACY_ARGS, codex.CHROME_PREVIOUS_ARGS),
         "mcp_servers.chrome_devtools.command": ("npx", str(home / "bin/codex-browser-mcp")),
     }
     if key in known and (old is None or old in known[key]):
@@ -240,16 +239,28 @@ class Update:
                 raise ValueError(f"Reconcile later changes to {path} before rollback")
             yield path, old, mode
 
-    def binary(self, version):
-        if version and version != rtk.RTK_VERSION:
-            _, contents, actual = rtk.binary_plan(self.home)
-            if actual != version:
+    def binary(self, planned_path, planned_version):
+        """Bind this attempt to the exact executable covered by its undo record."""
+        binary, contents, version = rtk.binary_plan(self.home)
+        if (binary, version) != (planned_path, planned_version):
+            raise ValueError("RTK changed during setup. Review and retry.")
+        if "rtk" in self.data:
+            if self.data.get("rtk_installed") != rtk.RTK_VERSION:
+                raise ValueError("An older RTK upgrade is incomplete. Retry its installer or run --rollback before setup.")
+            # Resume only while the original upgrade can still be rolled back.
+            target, current, _ = self.verified_binary_recovery()
+            if binary != target:
+                raise ValueError(f"Reconcile RTK location {target} before retrying setup")
+            if current != contents:
                 raise ValueError("RTK changed during setup. Review and retry.")
+        elif version and version != rtk.RTK_VERSION:
             backup = rtk.backup_path(self.home, version)
             check_copy(backup)
             self.write(backup, contents, expected=None)
-            self.data["rtk"] = [str(rtk.default_binary()), version]
+            self.data["rtk"] = [str(binary), version]
+            self.data["rtk_installed"] = rtk.RTK_VERSION
             self.save()
+        return binary, contents, version
 
     def guidance(self, plan):
         files = self.data["files"]
@@ -274,6 +285,10 @@ class Update:
     def finish(self, receipt):
         if not self.started and receipt == {k: v for k, v in self.previous.items() if k != "recovery"}:
             return
+        if "rtk" in self.data:
+            _, current, old = self.verified_binary_recovery()
+            if current == old:
+                raise ValueError("RTK changed during setup. Review and retry.")
         for name, (_, expected, _) in self.data["files"].items():
             path = self.home / name
             if digest(self.read(path)) != expected:
@@ -339,25 +354,29 @@ class Update:
         if "hooks" in self.data:
             self.restore_hooks(changes)
         if "rtk" in self.data:
-            self.restore_binary(changes)
+            binary, current, old = self.verified_binary_recovery()
+            if current != old:
+                changes[binary] = current, old
         return changes
 
-    def restore_binary(self, changes):
+    def verified_binary_recovery(self):
         target, version = self.data["rtk"]
-        if version not in ("legacy", rtk.RTK_PREVIOUS_VERSION) or target != str(rtk.default_binary()):
+        if version not in ("legacy", *rtk.RTK_PREVIOUS_VERSIONS) or target != str(rtk.default_binary()):
             raise ValueError("Unrecognized RTK recovery version or location")
         backup = rtk.backup_path(self.home, version)
         check_copy(backup)
         old = self.read(backup)
         if old is None or (old != rtk.legacy_alias_contents(self.home, "rtk") if version == "legacy"
                            else rtk.binary_version(old) != version):
-            raise ValueError(f"Reconcile RTK recovery copy at {backup} before rollback")
+            raise ValueError(f"Reconcile RTK recovery copy at {backup} before continuing")
         binary = rtk.default_binary()
         current = self.read(binary)
         if current != old:
-            if current is None or rtk.binary_version(current) != rtk.RTK_VERSION:
-                raise ValueError(f"Reconcile later changes to {binary} before rollback")
-            changes[binary] = current, old
+            # Setup 2.0 and 2.1 always installed 1.3.0 and recorded only the old version.
+            installed = self.data.get("rtk_installed", "1.3.0")
+            if current is None or not installed or rtk.binary_version(current) != installed:
+                raise ValueError(f"Reconcile later changes to {binary} before continuing")
+        return binary, current, old
 
     def recovery_history(self):
         receipt = self.previous

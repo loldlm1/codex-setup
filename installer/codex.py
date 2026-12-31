@@ -1,10 +1,12 @@
 """Edit owned user-level settings through Codex and verify Matt's checkout."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,10 @@ MARKET = f"https://github.com/{MATT_REPOSITORY}.git"
 MATT_PLUGIN = "mattpocock-skills@mattpocock"
 MATT_SKILLS = {f"mattpocock-skills:{name}": Path("skills/engineering") / name / "SKILL.md"
                for name in ("tdd", "code-review", "implement", "implement-spec")}
+CHROME_ISOLATED_FLAGS = ["--headless", "--isolated", "--no-usage-statistics"]
+CHROME_DEFAULT_FLAGS = [*CHROME_ISOLATED_FLAGS, "--no-performance-crux"]
+CHROME_LEGACY_ARGS = ["-y", "chrome-devtools-mcp@1.10.1", *CHROME_ISOLATED_FLAGS]
+CHROME_PREVIOUS_ARGS = ["-y", "chrome-devtools-mcp@1.16.0", *CHROME_DEFAULT_FLAGS]
 PORTABLE_DEFAULTS = {
     "agents.max_concurrent_threads_per_session": 6,
 }
@@ -94,17 +100,17 @@ def settings(home, config, integrations):
 
     if "chrome-devtools" in integrations:
         existing = servers.get("chrome_devtools")
-        flags = ["--headless", "--isolated", "--no-usage-statistics"]
-        args = ["-y", f"chrome-devtools-mcp@{CHROME_DEVTOOLS_VERSION}", *flags, "--no-performance-crux"]
-        no_discovery = "CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY"
+        args = ["-y", f"chrome-devtools-mcp@{CHROME_DEVTOOLS_VERSION}", *CHROME_DEFAULT_FLAGS]
+        env = {"CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY": "1"}
         key = "mcp_servers.chrome_devtools"
         if existing is None:
-            changes[key] = {"command": "npx", "args": args, "env": {no_discovery: "1"}}
-        elif (existing.get("command") == "npx"
-              and existing.get("args") == ["-y", "chrome-devtools-mcp@1.10.1", *flags]
-              and not {"env", "env_vars", "cwd"}.intersection(existing)):
-            changes[f"{key}.args"] = args
-            changes[f"{key}.env"] = {no_discovery: "1"}
+            changes[key] = {"command": "npx", "args": args, "env": env}
+        elif existing.get("command") == "npx" and not {"env_vars", "cwd"}.intersection(existing):
+            if existing.get("args") == CHROME_LEGACY_ARGS and "env" not in existing:
+                changes[f"{key}.args"] = args
+                changes[f"{key}.env"] = env
+            elif existing.get("args") == CHROME_PREVIOUS_ARGS and existing.get("env") == env:
+                changes[f"{key}.args"] = args
 
     existing = servers.get("graphify")
     if existing is None and "graphify" not in integrations:
@@ -240,6 +246,47 @@ def configure(home, fresh, trusted_machine, integrations, update, launchers):
     ensure_matt(cli, update.begin, MATT_REVISION, add=market is None)
 
 
+def matches_matt_tree(root, directory, ref, *, installed=False):
+    # Git diff applies local filters and line-ending conversions, even with a fresh index.
+    tree = git(root, "--no-replace-objects", "ls-tree", "-rlz", ref, check=False)
+    if tree.returncode or not tree.stdout:
+        return False
+    expected = {}
+    for entry in tree.stdout.rstrip(b"\0").split(b"\0"):
+        details, name = entry.split(b"\t", 1)
+        mode, _, oid, size = details.split()
+        path = directory / os.fsdecode(name)
+        # Codex omitted the top-level symlink from earlier Matt releases.
+        if installed and name == b"AGENTS.md" and mode == b"120000" and not os.path.lexists(path):
+            continue
+        expected[path] = mode, oid, size
+
+    pending = list(directory.iterdir())
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            if path != directory / ".git":
+                pending.extend(path.iterdir())
+            continue
+        if path == directory / ".codex-marketplace-install.json" and stat.S_ISREG(info.st_mode):
+            continue
+        if path not in expected:
+            return False
+        mode, oid, size = expected.pop(path)
+        if size != str(info.st_size).encode():
+            return False
+        if mode == b"120000" and stat.S_ISLNK(info.st_mode):
+            data = os.readlink(os.fsencode(path))
+        elif stat.S_ISREG(info.st_mode) and mode == (b"100755" if info.st_mode & stat.S_IXUSR else b"100644"):
+            data = path.read_bytes()
+        else:
+            return False
+        if hashlib.sha1(b"blob " + size + b"\0" + data).hexdigest().encode() != oid:
+            return False
+    return not expected
+
+
 def ensure_matt(cli, begin, revision, *, add=False, verify_only=()):
     with tempfile.TemporaryDirectory() as cwd:
         def native(*args):
@@ -253,12 +300,18 @@ def ensure_matt(cli, begin, revision, *, add=False, verify_only=()):
         root = marketplace_root()
         def at_revision(allowed):
             result = git(root, "rev-parse", "HEAD", check=False)
-            return result.returncode == 0 and result.stdout.decode().strip() in allowed
+            if result.returncode:
+                return False
+            head = result.stdout.decode().strip()
+            if (git(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--quiet", head,
+                    check=False).returncode or not matches_matt_tree(root, root, head)):
+                raise ValueError("Reconcile local changes to the Matt marketplace before continuing")
+            return head in allowed
         if not verify_only and not at_revision((revision,)):
             begin()
             native("plugin", "marketplace", "upgrade", "mattpocock")
-        if not verify_only and not at_revision((revision,)):
-            raise ValueError("Matt marketplace checkout does not match the reviewed revision")
+            if not at_revision((revision,)):
+                raise ValueError("Matt marketplace checkout does not match the reviewed revision")
         def installed_at_revision(allowed):
             skills = asyncio.run(app_request(cli, cwd, "skills/list", {"cwds": [cwd]}))
             matt = {s["name"]: s for group in skills["data"] for s in group["skills"]
@@ -277,22 +330,15 @@ def ensure_matt(cli, begin, revision, *, add=False, verify_only=()):
             if len(roots) != 1:
                 return False
             installed = roots.pop()
-            tree = f"--work-tree={installed}"
-            # Codex omits the top-level AGENTS.md symlink when copying this pinned plugin.
-            paths = ["."] if os.path.lexists(installed / "AGENTS.md") else [".", ":(exclude)AGENTS.md"]
-            extra = git(root, tree, "ls-files", "--others", "--", ".", ":(exclude).codex-marketplace-install.json")
-            return not extra.stdout and any(
-                git(root, tree, "diff", "--no-ext-diff", "--no-textconv", "--quiet",
-                    ref, "--", *paths, check=False).returncode == 0 for ref in allowed)
+            # A stopped upgrade can leave the cache and marketplace at different pins.
+            return any(matches_matt_tree(root, installed, ref, installed=True) for ref in allowed)
 
         def enabled():
             listing = json.loads(native("plugin", "list", "--marketplace", "mattpocock", "--json"))
             return any(p.get("pluginId") == MATT_PLUGIN and p.get("version") == MATT_VERSION
                        and p.get("enabled") for p in listing["installed"])
         if verify_only:
-            if (not at_revision(verify_only)
-                    or git(root, "status", "--porcelain", "--", ".", ":(exclude).codex-marketplace-install.json").stdout
-                    or not enabled() or not installed_at_revision(verify_only)):
+            if not at_revision(verify_only) or not enabled() or not installed_at_revision(verify_only):
                 raise ValueError("Reconcile later changes to the Matt plugin or marketplace before rollback")
             return
         if not enabled() or not installed_at_revision((revision,)):

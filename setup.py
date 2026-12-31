@@ -102,7 +102,7 @@ def source_release():
     if not SEMVER.fullmatch(version):
         version = None
     commit = git(SOURCE, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
-    patch = working_diff(SOURCE, ("VERSION", "setup.py", "installer", "AGENTS.md", "workflow", "chat-project"),
+    patch = working_diff(SOURCE, ("VERSION", "setup.py", "installer", "AGENTS.md", "workflow"),
                          "--binary")
     return {"version": version, "source_commit": commit,
             "portable_changes": hashlib.sha256(patch).hexdigest() if patch else None}
@@ -578,7 +578,7 @@ def main():
         if empty:
             update.data["fresh_home"] = location(home)
             update.begin()
-        update.binary(plan.version)
+        binary_snapshot = update.binary(plan.binary, plan.version)
         receipt = release | {"attempt": "completed"}
         if home != SOURCE:
             resume_displaced(home, apply=True)
@@ -588,7 +588,7 @@ def main():
             raise ValueError(f"{home} is no longer a fresh Codex Home. Review the settings and retry.")
         os.environ["CODEX_HOME"] = str(home)
         codex.configure(home, fresh, args.trusted_machine, args.enable, update, plan.launchers)
-        rtk.configure(home, update)
+        rtk.configure(home, update, binary_snapshot)
         if source_release() != release:
             raise ValueError("The source revision or portable files changed during setup; retry from the reviewed checkout")
         update.finish(receipt)

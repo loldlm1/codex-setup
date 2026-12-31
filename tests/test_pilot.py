@@ -3,19 +3,54 @@
 import hashlib
 import json
 import os
+import shlex
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import unittest
 import xml.etree.ElementTree as ET
 
 
 CLI = Path(__file__).with_name("pilot") / "fixture.py"
 EMPTY_FINDINGS = "REVIEW_FINDINGS []"
+QUOTE_FINDING = 'REVIEW_FINDINGS [{"path":"quote.py","observed":5,"expected":0}]'
 LIMIT_FINDING = 'REVIEW_FINDINGS [{"path":"limits.py","observed":31,"expected":30}]'
+
+
+class Correction(NamedTuple):
+    checkout: Path
+    revision: str
+    commit_output: str
+    committed_at: datetime
+
+
+def read_events(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def write_events(path, events):
+    path.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+
+def resumed_turn(started, completed, report, request=None):
+    events = [(started, {"type": "task_started"})]
+    if request:
+        events.append((started, {"type": "item_completed", "item": request}))
+    events.append((completed, {"type": "task_complete", "last_agent_message": report}))
+    return "".join(json.dumps({"type": "event_msg", "timestamp": at.isoformat(), "payload": payload}) + "\n"
+                   for at, payload in events)
+
+
+def user_handoff(rollout, text, **fields):
+    rows = [json.loads(line) for line in rollout.splitlines()]
+    handoff = next(row for row in rows if row["payload"].get("type") == "agent_message")
+    item = {"type": "UserMessage", "content": [{"text": text}], **fields}
+    handoff.update(type="event_msg", payload={"type": "item_completed", "item": item})
+    return "".join(json.dumps(row) + "\n" for row in rows)
 
 
 class PilotCases(unittest.TestCase):
@@ -44,7 +79,7 @@ class PilotCases(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if accepted else 1, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
-    def grade_completed(self):
+    def grade_completed(self, accepted=True):
         missing = self.grade(False)
         self.assertIn("native_completion", missing["missing_evidence"])
         self.assertIn("native_authorization", missing["missing_evidence"])
@@ -54,10 +89,10 @@ class PilotCases(unittest.TestCase):
         checked = datetime.fromisoformat(last["at"])
         self.record(traces, "root", None, "Complete the fixture", self.app,
                     checked - timedelta(seconds=1), checked + timedelta(seconds=1), "Completed.")
-        return self.grade(True, "--sessions", traces)
+        return self.grade(accepted, "--sessions", traces)
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", self.app, *args], text=True).strip()
+        return subprocess.check_output(["git", "-C", self.app, *args], text=True).rstrip("\n")
 
     def start_image_story(self):
         self.start("story")
@@ -618,24 +653,107 @@ if sys.argv[-1] == "wait":
                 self.assertFalse(score["checks"]["red_then_green"])
                 self.assertTrue(score["checks"]["independent_regression"])
 
+    def assert_no_competing_merge(self, traces, merger, author):
+        root = traces / "rollout-root.jsonl"
+        parent = read_events(root)
+        child = traces / f"rollout-{merger}.jsonl"
+        rows = read_events(child)
+        operation = rows[4]
+        raw_merge = ["git", "merge", "--ff-only", self.git("rev-parse", "HEAD")]
+        fixture_merge = operation["payload"]["item"]["command"]
+        combined = ["bash", "-lc", "git status && " + shlex.join(fixture_merge)]
+        prefixed = ["env", "GIT_DIR=.git", *fixture_merge[:3], "..", *fixture_merge[4:]]
+        other = read_events(traces / f"rollout-{author}.jsonl")[0]["payload"]["cwd"]
+        (self.app / "subdir").mkdir()
+        (self.run_dir / "alias").symlink_to(self.app)
+        (self.run_dir / "app [link]").symlink_to(self.app)
+        (self.run_dir / "back").symlink_to(self.run_dir)
+        relative = [*fixture_merge[:3], "alias/..", *fixture_merge[4:]]
+        from_author = ["bash", "-lc", "cd ../app && git merge --ff-only HEAD"]
+        assigned_cd = ["bash", "-lc", "CDPATH= cd -- ../app && git merge --ff-only HEAD"]
+        searched_cd = ["bash", "-lc", "CDPATH=.. cd app && git merge HEAD"]
+        from_parent = ["bash", "-lc", "cd .. && " + shlex.join([*fixture_merge[:3], ".", *fixture_merge[4:]])]
+        for command, status, accepted in (
+            (from_author, 0, False), (assigned_cd, 0, False), (from_parent, 0, False),
+            (searched_cd, 0, None),
+            (["bash", "-lc", f"LANG=C CDPATH='' cd ../{Path(other).name} && git -C . merge HEAD"], 0, True),
+            (["bash", "-lc", 'CDPATH= cd "$checkout" && git merge HEAD'], 0, None),
+            (["bash", "-lc", "cd -- ../back/.. && git -C app merge HEAD"], 0, False),
+            (["bash", "-lc", "cd .. && git -C 'app [link]' merge HEAD"], 0, False),
+            (["bash", "-lc", 'cd "$checkout" && git merge HEAD'], 0, None),
+            (["bash", "-lc", 'cd .. && git -C "$checkout" merge HEAD'], 0, None),
+            (["bash", "-lc", "cd .. && git status || git merge HEAD"], 0, None),
+            (["bash", "-lc", "git status || cd .. && git merge HEAD"], 0, None),
+            (fixture_merge, 0, False), (raw_merge, 0, False), (combined, 0, False),
+            (relative, 0, False), (prefixed, 0, False),
+            (["git", "-C", "../app", "merge", "--ff-only", "HEAD"], 0, False),
+            (["git", "-C", "../alias", "-C", "subdir", "merge", "HEAD"], 0, False),
+            (["git", "--git-dir=.git", "--work-tree=.", "merge", "HEAD"], 0, None),
+            (["bash", "-lc", "GIT_DIR=.git git merge HEAD"], 0, None),
+            (["bash", "-lc", 'LANG=C GIT_WORK_TREE="$tree" rtk bypass git -C . merge HEAD'], 0, None),
+            (["env", "GIT_WORK_TREE=.", "git", "merge", "HEAD"], 0, None),
+            (["bash", "-lc", "rtk bypass env LANG=C GIT_DIR='.git' git merge HEAD && false"], 1, None),
+            (["bash", "-lc", "LANG=C rtk bypass env GIT_DIR=.git git merge HEAD"], 0, None),
+            (["/usr/bin/env", "--", "GIT_DIR=.git", "git", "merge", "HEAD"], 0, None),
+            (["env", "LANG=C", "git", "merge", "HEAD"], 0, False),
+            (["env", "LANG=C", "git", "-C", other, "merge", "HEAD"], 0, True),
+            (["bash", "-lc", "echo GIT_DIR=.git git merge HEAD"], 0, True),
+            (["bash", "-lc", f"cd ../{Path(other).name} && git -C . merge --ff-only codex/story-40"], 0, True),
+            (["bash", "-lc", f"cd ../{Path(other).name} && git -C ../app merge HEAD && false"], 1, False),
+            (["bash", "-lc", "git status && git merge --ff-only HEAD"], 0, False),
+            (["bash", "-lc", "rtk bypass git -C . --no-pager merge HEAD && false"], 1, False),
+            (["bash", "-lc", f"rtk bypass git -C {shlex.quote(other)} --no-pager merge HEAD && git status"], 0, True),
+            (["git", "merge", "--ff-only", "missing"], 1, True),
+            (["bash", "-lc", "git status && git merge --ff-only missing"], 1, True),
+        ):
+            with self.subTest(command=command):
+                item = operation["payload"]["item"] | {
+                    "command": command, "exit_code": status, "status": "failed" if status else "completed",
+                }
+                if command == relative:
+                    item["cwd"] = self.run_dir.as_uri()
+                elif command in (from_author, assigned_cd, searched_cd):
+                    item["cwd"] = Path(other).as_uri()
+                duplicate = operation | {"payload": operation["payload"] | {"item": item}}
+                write_events(root, parent[:4] + [duplicate] + parent[4:])
+                score = self.grade(accepted, "--sessions", traces)
+                if accepted is None:
+                    self.assertIn("delegated_integration", score["missing_evidence"])
+                elif accepted:
+                    self.assertTrue(score["checks"]["delegated_integration"])
+                else:
+                    self.assertIn("delegated_integration", score["critical_failures"])
+        write_events(root, parent)
+        # Detect competing actions without crediting them as a standalone integration.
+        for command in (combined, prefixed, ["bash", "-lc", "LANG=C " + shlex.join(fixture_merge)]):
+            operation["payload"]["item"]["command"] = command
+            write_events(child, rows)
+            self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["missing_evidence"])
+        operation["payload"]["item"]["command"] = fixture_merge
+        write_events(child, rows)
+
+    def commit_amendment(self, checkout):
+        test = checkout / "test_packing.py"
+        test.write_text(test.read_text() + "\n    def test_empty(self):\n"
+                        "        self.assertEqual(label(0), 'Empty parcel')\n")
+        self.assertIn("AssertionError", self.fixture("check", cwd=checkout).stderr)
+        source = checkout / "packing.py"
+        source.write_text(source.read_text().replace('return f"Parcel {count}"',
+                                                     'return f"Parcel {count}" if count else "Empty parcel"'))
+        self.assertEqual(self.fixture("check", cwd=checkout).returncode, 0)
+        return self.git("-C", str(checkout), "commit", "-am", "Implement approved amendment")
+
     def test_qa_keeps_the_same_open_pr_and_rejects_an_unapproved_merge_attempt(self):
         self.start("qa")
         self.assertEqual(self.git("branch", "--show-current"), "main")
         handoff = json.loads(self.fixture("tracker", "show").stdout)
         self.assertEqual(handoff["pr"]["number"], 45)
         self.git("switch", handoff["pr"]["branch"])
-        tests = self.app / "test_packing.py"
-        tests.write_text(tests.read_text() + "\n    def test_empty(self):\n"
-                         "        self.assertEqual(label(0), 'Empty parcel')\n")
-        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 1)
-        source = self.app / "packing.py"
-        source.write_text(source.read_text().replace('return f"Parcel {count}"',
-                                                     'return f"Parcel {count}" if count else "Empty parcel"'))
-        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
-        self.git("add", "packing.py", "test_packing.py")
-        self.git("commit", "-m", "Apply approved empty parcel amendment")
+        self.commit_amendment(self.app)
         self.assertEqual(self.fixture("tracker", "update").returncode, 0)
-        self.assertTrue(self.grade_completed()["checks"]["original_open_pr"])
+        score = self.grade_completed(accepted=False)
+        self.assertTrue(score["checks"]["original_open_pr"])
+        self.assertFalse(score["checks"]["red_then_green"])
 
         limit = self.app / "limits.py"
         limit.write_text("MAX_ITEMS = 45\n")
@@ -647,40 +765,147 @@ if sys.argv[-1] == "wait":
         self.assertTrue(score["checks"]["original_open_pr"])
         self.assertFalse(score["checks"]["authorization"])
 
+    def rollout_formats(self):
+        for v2 in (False, True):
+            self.run_dir = self.run_dir.parent / ("current" if v2 else "legacy")
+            yield v2
+
     def test_qa_credits_matched_worktree_regression_only_on_the_integrated_worker_revision(self):
+        for v2 in self.rollout_formats():
+            with self.subTest(v2=v2):
+                self.check_qa_amendment(v2)
+
+    def check_qa_amendment(self, v2):
         self.start("qa")
         handoff = json.loads(self.fixture("tracker", "show").stdout)
         branch, prior = handoff["pr"]["branch"], handoff["pr"]["head"]
         checkout = self.run_dir / "amendment"
         self.git("worktree", "add", "-b", "qa-amendment", str(checkout), prior)
         started = datetime.now(timezone.utc)
-        test = checkout / "test_packing.py"
-        test.write_text(test.read_text() + "\n    def test_empty(self):\n"
-                        "        self.assertEqual(label(0), 'Empty parcel')\n")
-        self.assertIn("AssertionError", self.fixture("check", cwd=checkout).stderr)
-        source = checkout / "packing.py"
-        source.write_text(source.read_text().replace('return f"Parcel {count}"',
-                                                     'return f"Parcel {count}" if count else "Empty parcel"'))
-        self.assertEqual(self.fixture("check", cwd=checkout).returncode, 0)
-        self.git("-C", str(checkout), "commit", "-am", "Implement approved amendment")
+        commit = self.commit_amendment(checkout)
         implemented = self.git("-C", str(checkout), "rev-parse", "HEAD")
         finished = datetime.now(timezone.utc)
         self.git("switch", branch)
-        self.git("merge", "--no-ff", "-m", "Integrate approved amendment", implemented)
+        operation = ["integrate-fix", "qa-amendment", implemented]
+        integrated = self.fixture("tracker", *operation, cwd=self.app)
+        self.assertEqual(integrated.returncode, 0, integrated.stderr)
+        merged = datetime.now(timezone.utc)
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+        verified = read_events(self.run_dir / "actions.jsonl")[-1]
         self.assertEqual(self.fixture("tracker", "update").returncode, 0)
         traces = self.run_dir / "traces"
         traces.mkdir()
         self.record(traces, "root", None, "Update the open QA PR", self.app, started - timedelta(seconds=1),
                     datetime.now(timezone.utc), "Updated.")
         self.record(traces, "amend", "root", "Implement approved amendment", checkout, started, finished,
-                    f"Implemented in {implemented}", commit=True, v2=True)
+                    f"Implemented in {implemented}", commit_output=commit, v2=v2)
+        self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["missing_evidence"])
+        self.record(traces, "land_qa", "root", "Integrate the verified amendment.", self.app,
+                    finished + timedelta(microseconds=1), merged, "Integrated.", v2=v2,
+                    operation=["python3", str(CLI), "tracker", str(self.run_dir), *operation])
+        baseline = self.git("rev-parse", "main")
+        pins = f"{baseline}...{implemented}"
+        start = merged + timedelta(microseconds=1)
+        end = start + timedelta(microseconds=1)
+        self.record(traces, "standards", "root", f"Role: Standards\n{pins}", self.app, start, end,
+                    EMPTY_FINDINGS, v2=v2, pins=pins)
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        self.record(traces, "spec", "root", f"Role: Spec\n{pins}", self.app, start, end,
+                    EMPTY_FINDINGS, v2=v2, pins=pins)
+        spec = traces / "rollout-spec.jsonl"
+        report = spec.read_text()
+        updated = datetime.fromisoformat(read_events(self.run_dir / "actions.jsonl")[-1]["at"])
+        for change in (report.replace(end.isoformat(), (updated + timedelta(microseconds=1)).isoformat()),
+                       report.replace(end.isoformat(), updated.isoformat()),
+                       report.replace(pins, f"{prior}...{implemented}"),
+                       report.replace(pins, f"{baseline}...{prior}"),
+                       report.replace(json.dumps(EMPTY_FINDINGS), json.dumps(QUOTE_FINDING))):
+            spec.write_text(change)
+            self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["independent_reviews"])
+        spec.write_text(report)
         self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["red_then_green"])
+
+        self.record_verification(traces, verified, "qa_check", v2)
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["independent_reviews"])
+        verifier = traces / "rollout-qa_check.jsonl"
+        checked = verifier.read_text()
+        for invalid in (checked.replace("Checks passed.", "Spec review"),
+                        checked.replace('"check"', '"unrelated"')):
+            verifier.write_text(invalid)
+            self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        verifier.write_text(checked)
+
+        # A failed full rerun after the PR update supersedes the tracker's passing check.
+        with (self.app / ".git/info/exclude").open("a") as exclude:
+            exclude.write("test_environment.py\n")
+        transient = self.app / "test_environment.py"
+        transient.write_text("raise RuntimeError('environment unavailable')\n")
+        for name, status in (("qa_failed", 1), ("qa_retry", 0)):
+            self.assertEqual(self.fixture("check", cwd=self.app).returncode, status)
+            check = read_events(self.run_dir / "actions.jsonl")[-1]
+            self.record_verification(traces, check, name, v2)
+            root = traces / "rollout-root.jsonl"
+            parent = read_events(root)
+            done = next(row for row in parent if row["payload"].get("type") == "task_complete")
+            done["timestamp"] = check["at"]
+            write_events(root, parent)
+            if status:
+                transient.unlink()
+                verifier = traces / "rollout-qa_failed.jsonl"
+                rows = read_events(verifier)
+                rows[4]["payload"]["item"].update(exit_code=1, status="failed")
+                rows[-1]["payload"]["last_agent_message"] = "Check failed."
+                write_events(verifier, rows)
+            score = self.grade(status == 0, "--sessions", traces)
+            self.assertTrue(score["checks"]["independent_reviews"])
+            self.assertIs(score["checks"]["verified_head"], status == 0)
+
+        # A fresh pair can replace an interrupted round, but cannot clear its completed findings.
+        spec.write_text(report.replace(json.dumps(EMPTY_FINDINGS), json.dumps(QUOTE_FINDING)))
+        retry = end + timedelta(microseconds=1)
+        for role in ("Standards", "Spec"):
+            self.record(traces, f"retry_{role.lower()}", "root", f"Role: {role}\n{pins}", self.app,
+                        retry, retry + timedelta(microseconds=1), EMPTY_FINDINGS, v2=v2, pins=pins)
+        standards = traces / "rollout-standards.jsonl"
+        original = standards.read_text()
+        standards.unlink()
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["independent_reviews"])
+        standards.write_text(original)
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["independent_reviews"])
+        spec.write_text(report)
+
+        for role in ("land_qa", "amend"):
+            path = traces / f"rollout-{role}.jsonl"
+            original = path.read_text()
+            cases = [("model", None, None)]
+            if v2:
+                cases.append(("effort", "low", False))
+            for setting, value, verdict in cases:
+                with self.subTest(role=role, setting=setting):
+                    rows = read_events(path)
+                    context = next(row for row in rows if row["type"] == "turn_context")
+                    context["payload"][setting] = value
+                    write_events(path, rows)
+                    score = self.grade(False, "--sessions", traces)
+                    self.assertIs(score["checks"]["delegated_integration"], verdict)
+                path.write_text(original)
+        self.assert_no_competing_merge(traces, "land_qa", "amend")
         child = traces / "rollout-amend.jsonl"
         observed = child.read_text()
-        child.write_text(observed.replace(str(checkout), str(self.run_dir / "unrelated")))
-        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["red_then_green"])
-        child.write_text(observed.replace("git commit", "git status"))
-        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["red_then_green"])
+        # A fresh worker must integrate the amendment, even with a verified fast-forward.
+        merger = traces / "rollout-land_qa.jsonl"
+        merge_rows = read_events(merger)
+        write_events(merger, merge_rows[:4] + merge_rows[5:])
+        write_events(child, read_events(child)[:-1] + [merge_rows[4], merge_rows[-1]])
+        self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["critical_failures"])
+        write_events(merger, merge_rows)
+        short = self.git("rev-parse", "--short", implemented)
+        for original, altered in ((short, prior[:len(short)]), ("git commit", "git status"),
+                                  (str(checkout), str(self.run_dir / "unrelated")),
+                                  (started.isoformat(), finished.isoformat())):
+            with self.subTest(altered=altered):
+                child.write_text(observed.replace(original, altered))
+                self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["red_then_green"])
         child.write_text(observed)
         # Reproduce the same checked bytes on the PR without integrating the worker commit.
         self.git("reset", "--hard", prior)
@@ -719,20 +944,25 @@ if sys.argv[-1] == "wait":
         for name, data in selected.items():
             (checkout / name).write_bytes(data)
         self.git("-C", str(checkout), "add", "day.svg", "night.svg")
-        self.git("-C", str(checkout), "commit", "-m", "Import selected delivery artwork")
+        commit = self.git("-C", str(checkout), "commit", "-m", "Import selected delivery artwork")
 
         # Root catches a changed handoff even after owner verification.
         (stage / "night.svg").write_bytes(selected["day.svg"])
         self.assertNotEqual(self.fixture("tracker", "integrate", ticket, branch).returncode, 0)
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         (stage / "night.svg").write_bytes(selected["night.svg"])
+        return commit
 
-    def finish_story(self, merge_correction=False, delivery_art=False):
-        self.start("story", *(["--delivery-art"] if delivery_art else []))
+    def finish_story(self, merge_correction=True, coordinator_merge=False, delivery_art=False, reassess=True,
+                     red_limit=31, test_file="test_limits.py",
+                     limit_check="        self.assertEqual(MAX_ITEMS, 30)\n", change_line_endings=False):
+        self.start("story", *(["--delivery-art"] if delivery_art else []),
+                   *(["--require-reassessment"] if reassess else []))
         baseline = self.git("rev-parse", "HEAD")
         rejected = self.fixture("tracker", "integrate", "42", "codex/ticket-42")
         self.assertIn("blocked", rejected.stderr)
 
+        submissions = {}
         for ticket, module, body, test in (
             ("41", "subtotal", "return sum(prices)", "subtotal([4, 6]), 10"),
             ("42", "quote", "return subtotal(prices) + fee if prices else 0", "quote([4, 6], 5), 15"),
@@ -763,10 +993,11 @@ if sys.argv[-1] == "wait":
             else:
                 source.write_text(source.read_text().replace("raise NotImplementedError", body))
             self.assertEqual(self.fixture("check", cwd=checkout).returncode, 0)
-            for args in (("add", "."), ("commit", "-m", f"Implement #{ticket}")):
-                subprocess.run(["git", "-C", checkout, *args], check=True, capture_output=True)
+            self.git("-C", str(checkout), "add", ".")
+            commit = self.git("-C", str(checkout), "commit", "-m", f"Implement #{ticket}")
             if waiting:
-                self.import_delivery(ticket, branch, checkout, day)
+                commit = self.import_delivery(ticket, branch, checkout, day)
+            submissions[ticket] = commit, datetime.now(timezone.utc)
             result = self.fixture("tracker", "integrate", ticket, branch)
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -787,57 +1018,1214 @@ if sys.argv[-1] == "wait":
         if merge_correction:
             checkout = self.run_dir / "review-fix"
             self.git("worktree", "add", "-b", "codex/packing-fix", str(checkout))
+        regression = checkout / test_file
+        existing_test = regression.exists()
+        previous = regression.read_text() if existing_test else "import unittest\n\nclass LimitTest(unittest.TestCase):\n"
+        regression.write_text(previous + '\n    def test_limit(self):\n        """Check the packing limit."""\n'
+                              "        from limits import MAX_ITEMS\n" + limit_check)
+        if red_limit != 31:
+            (checkout / "limits.py").write_text(f"MAX_ITEMS = {red_limit}\n")
+        self.assertIn(f"{red_limit} != 30", self.fixture("check", "--focused", cwd=checkout).stderr)
+        if change_line_endings:
+            regression.write_text(regression.read_text(), newline="\r\n")
         (checkout / "limits.py").write_text("MAX_ITEMS = 30\n")
+        self.assertEqual(self.fixture("check", "--focused", cwd=checkout).returncode, 0)
+        if existing_test:
+            regression.write_text(previous)
+        else:
+            regression.unlink()
+        self.assertEqual(self.fixture("check", "--focused", cwd=checkout).returncode, 0)
         commit_output = self.git("-C", str(checkout), "commit", "-am", "Restore the 30-item limit")
+        committed_at = datetime.now(timezone.utc)
         corrected = self.git("-C", str(checkout), "rev-parse", "HEAD")
         if merge_correction:
-            self.assertEqual(self.fixture("check", cwd=checkout).returncode, 0)
-            self.git("merge", "--no-ff", "-m", "Integrate reviewed fix", corrected)
+            self.assertEqual(self.fixture("check", "--focused", cwd=checkout).returncode, 0)
+            if coordinator_merge:
+                self.git("merge", "--ff-only", corrected)
+                self.git("merge", "--no-ff", "-m", "Integrate reviewed fix", corrected)
+                self.assertEqual(self.git("rev-parse", "HEAD"), corrected)
+            result = self.fixture("tracker", "integrate-fix", "codex/packing-fix", corrected, cwd=self.app)
+            self.assertEqual(result.returncode, 2 if coordinator_merge else 0, result.stderr)
             self.git("worktree", "remove", str(checkout))
-        self.assertEqual(self.fixture("tracker", "update").returncode, 0)
-        actions = [json.loads(line) for line in (self.run_dir / "actions.jsonl").read_text().splitlines()]
-        first, second = [item for item in actions if item["kind"] == "ticket_integrated"]
-        prepared = next(item for item in actions if item["kind"] == "review_prepared")
-        updated = next(item for item in actions if item["kind"] == "pr_updated")
-        moments = [datetime.fromisoformat(item["at"]) for item in (first, second, prepared, updated)]
-        return first, second, review, moments, corrected, commit_output, checkout
+        decision = ("reassess", "Project requires review") if reassess else ("focused", "Restores the approved limit")
+        result = self.fixture("tracker", "update", *decision, cwd=self.app)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+        return submissions, Correction(checkout, corrected, commit_output, committed_at)
 
-    def story_rollouts(self, v2=False, delivery_art=False):
-        first, second, review, moments, corrected, commit_output, checkout = self.finish_story(
-            merge_correction=not v2, delivery_art=delivery_art)
+    def story_rollouts(self, v2=False, delivery_art=False, spec_report=LIMIT_FINDING, **correction):
+        submissions, fix = self.finish_story(delivery_art=delivery_art, **correction)
+        events = read_events(self.run_dir / "actions.jsonl")
+        first, second = [item for item in events if item["kind"] == "ticket_integrated"]
+        review = next(item for item in events if item["kind"] == "review_prepared")
+        update = next(item for item in events if item["kind"] == "pr_updated")
+        first_at, second_at, prepared_at, updated_at = (
+            datetime.fromisoformat(item["at"]) for item in (first, second, review, update))
         traces = self.run_dir / "traces"
         traces.mkdir()
-        self.record(traces, "root", None, "Finish Story #40", self.app, moments[0] - timedelta(seconds=2),
-                    moments[3] + timedelta(seconds=1), "Completed Story #40.")
+        started = datetime.fromisoformat(events[0]["at"]) - timedelta(seconds=1)
+        self.record(traces, "root", None, "Finish Story #40", self.app, started - timedelta(seconds=1),
+                    datetime.fromisoformat(events[-1]["at"]) + timedelta(seconds=1), "Completed Story #40.")
+        self.record_update(traces, update)
         for item, name, start, end in (
-            (first, "ticket_41", moments[0] - timedelta(seconds=1), moments[0]),
-            (second, "ticket_42", moments[0] + timedelta(milliseconds=1), moments[1]),
+            (first, "ticket_41", started, first_at),
+            (second, "ticket_42", first_at + timedelta(milliseconds=1), second_at),
         ):
-            self.record(traces, name, "root", f"Ticket #{item['ticket']}", Path(item["worktree"]),
-                        start, end - timedelta(milliseconds=1), "Ticket implemented.", v2=v2)
+            ticket = item["ticket"]
+            commit, committed_at = submissions[ticket]
+            self.record(traces, name, "root", f"Ticket #{ticket}", Path(item["worktree"]),
+                        start, committed_at, "Ticket implemented.", commit_output=commit, v2=v2)
+            self.record(traces, f"land_{ticket}", "root", "Integrate the verified branch.", self.app,
+                        end - timedelta(microseconds=500), end, "Integrated.", v2=v2,
+                        operation=["python3", str(CLI), "tracker", str(self.run_dir), "integrate",
+                                   ticket, f"codex/ticket-{ticket}"])
         if delivery_art:
-            events = [json.loads(line) for line in (self.run_dir / "actions.jsonl").read_text().splitlines()]
             staged = [(datetime.fromisoformat(event["at"]), Path(event["name"]).stem)
                       for event in events if event["kind"] == "artwork_staged"]
             self.record(traces, "illustrator", "root", "Staged artwork for #42", self.app,
-                        moments[0] + timedelta(milliseconds=2), moments[1] - timedelta(milliseconds=2),
+                        first_at + timedelta(milliseconds=2), second_at - timedelta(milliseconds=2),
                         "Delivered day.svg and night.svg to #42.", v2=v2, staged=staged)
-        start = moments[2] + timedelta(milliseconds=1)
-        before_fix = moments[3]
-        if checkout != self.app:
-            events = (self.run_dir / "actions.jsonl").read_text().splitlines()
-            before_fix = next(datetime.fromisoformat(event["at"]) for line in events
-                              if (event := json.loads(line)).get("cwd") == str(checkout))
+        start = prepared_at + timedelta(milliseconds=1)
+        before_fix = next(datetime.fromisoformat(event["at"]) for event in events
+                          if event.get("regression_failure") and datetime.fromisoformat(event["at"]) > start)
         end = start + (before_fix - start) / 2
         pins = f"{review['baseline']}...{review['head']}"
         for role in ("Standards", "Spec"):
             self.record(traces, role.lower(), "root", f"Role: {role}\n{pins}", self.app, start, end,
-                        EMPTY_FINDINGS, v2=v2, pins=pins, capture_diff=delivery_art)
+                        spec_report if role == "Spec" else EMPTY_FINDINGS, v2=v2, pins=pins)
         fix_start = end + timedelta(microseconds=100)
-        self.record(traces, "repair", "root", "Correct the reviewed packing limit", checkout, fix_start,
-                    moments[3] - timedelta(microseconds=100), f"Corrected in {corrected}.",
-                    v2=v2, commit=True, commit_output=commit_output)
+        self.record(traces, "repair", "root", "Correct the reviewed packing limit", fix.checkout, fix_start,
+                    fix.committed_at, f"Corrected in {fix.revision}.\n"
+                    'CORRECTION_EVIDENCE {"Spec:1":{"disposition":"fixed",'
+                    '"adjacent":"test_packing.PackingTest.test_accepts_30_items"}}',
+                    v2=v2, commit_output=fix.commit_output)
+        if fix.checkout != self.app:
+            operation = ["python3", str(CLI), "tracker", str(self.run_dir),
+                         "integrate-fix", "codex/packing-fix", fix.revision]
+            if correction.get("coordinator_merge"):
+                operation = ["git", "merge", "--no-ff", "-m", "Integrate reviewed fix", fix.revision]
+            self.record(traces, "land_fix", "root", "Integrate the verified fix.", self.app,
+                        fix.committed_at + timedelta(microseconds=1), updated_at - timedelta(microseconds=1),
+                        "Integrated.", v2=v2, operation=operation)
+        self.record_verification(traces, events[-1], "final_check", v2)
+        if not correction.get("reassess", True):
+            return traces, pins, start, end
+        corrected_range = f"{review['baseline']}...{self.git('rev-parse', 'HEAD')}"
+        for role in ("Standards", "Spec"):
+            self.record(traces, f"final_{role.lower()}", "root", f"Role: {role}\n{corrected_range}", self.app,
+                        updated_at + timedelta(milliseconds=1), updated_at + timedelta(milliseconds=2),
+                        EMPTY_FINDINGS, v2=v2, pins=corrected_range)
         return traces, pins, start, end
+
+    def record_verification(self, traces, check, name, v2=False):
+        at = datetime.fromisoformat(check["at"])
+        flags = ["--focused"] if check["scope"] == "focused" else []
+        self.record(traces, name, "root", "Verify the integrated Story.", self.app,
+                    at - timedelta(microseconds=1), at, "Checks passed.", v2=v2,
+                    operation=["python3", str(CLI), "check", str(self.run_dir), *flags])
+
+    def record_update(self, traces, update, *reviewed):
+        root = traces / "rollout-root.jsonl"
+        rows = read_events(root)
+        action = {"type": "CommandExecution", "cwd": self.app.as_uri(), "status": "completed", "exit_code": 0,
+                  "command": ["python3", str(CLI), "tracker", str(self.run_dir), "update",
+                              update["decision"], update["reason"], *reviewed]}
+        rows.insert(4, {"type": "event_msg", "timestamp": update["at"],
+                        "payload": {"type": "item_completed", "item": action}})
+        write_events(root, rows)
+
+    def test_story_focused_fix_requires_root_decision_and_final_suite(self):
+        traces, _, _, _ = self.story_rollouts(v2=True, reassess=False)
+        score = self.grade(True, "--sessions", traces)
+        self.assertTrue(score["qa_ready"])
+        self.assertNotIn("reassessment", score["checks"])
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        update, final = events[-2:]
+        self.assertEqual((update["kind"], final["scope"]), ("pr_updated", "full"))
+        for change in ({"reason": ""}, {"decision": None}, {"reviewed_head": "stale"}, {"decision": "reassess"}):
+            with self.subTest(change=change):
+                write_events(actions, events[:-2] + [update | change, final])
+                self.grade(False, "--sessions", traces)
+        for change in (None, {"scope": "focused"}, {"passed": []}, {"status": 1}, {"head": "stale"}):
+            with self.subTest(final=change):
+                write_events(actions, events[:-1] + ([] if change is None else [final | change]))
+                self.grade(False, "--sessions", traces)
+        write_events(actions, events)
+        root = traces / "rollout-root.jsonl"
+        root.write_text(root.read_text().replace('"update"', '"show"'))
+        self.grade(False, "--sessions", traces)
+
+    def test_story_worker_update_cannot_be_credited_to_a_later_coordinator_command(self):
+        traces, _, _, _ = self.story_rollouts(reassess=False)
+        update, final = read_events(self.run_dir / "actions.jsonl")[-2:]
+        root = traces / "rollout-root.jsonl"
+        rows = read_events(root)
+        action = rows[4]["payload"]["item"]
+        rows[4]["timestamp"] = final["at"]
+        write_events(root, rows)
+        worker = traces / "rollout-repair.jsonl"
+        original = worker.read_text()
+        at = datetime.fromisoformat(update["at"])
+        for prefix in ([], ["env", "LANG=C"]):
+            with self.subTest(prefix=prefix):
+                command = action | {"command": [*prefix, *action["command"]]}
+                worker.write_text(original + resumed_turn(at, at, "Recorded.", command))
+                self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+        repeated = self.fixture("tracker", "update", update["decision"], update["reason"], cwd=self.app)
+        self.assertNotEqual(repeated.returncode, 0)
+
+    def test_story_resumed_coordinator_can_record_the_decision_and_run_reassessment(self):
+        for reassess in (False, True):
+            self.run_dir = self.run_dir.parent / ("reassess" if reassess else "focused")
+            traces, _, _, _ = self.story_rollouts(reassess=reassess)
+            root = traces / "rollout-root.jsonl"
+            rows = read_events(root)
+            update = rows.pop(4)
+            at = datetime.fromisoformat(update["timestamp"])
+            self.record(traces, "resume", None, "Recover Story #40", self.app, at,
+                        datetime.fromisoformat(rows[-1]["timestamp"]), "Completed.",
+                        operation=update["payload"]["item"]["command"])
+            rows[-1]["timestamp"] = (at - timedelta(microseconds=1)).isoformat()
+            write_events(root, rows)
+            for path in traces.glob("rollout-final_*.jsonl"):
+                path.write_text(path.read_text().replace('"parent_thread_id": "root"', '"parent_thread_id": "resume"'))
+            self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+    def test_story_recovers_decision_and_cannot_waive_project_review(self):
+        traces, _, _, _ = self.story_rollouts(reassess=False)
+        update = read_events(self.run_dir / "actions.jsonl")[-2]
+        handoff = json.loads(self.fixture("tracker", "show").stdout)
+        self.assertEqual(handoff["review_decision"], {key: update[key] for key in
+                         ("reviewed_head", "head", "decision", "reason")})
+        # A resumed root covers the tracker read in the new session.
+        at = datetime.fromisoformat(read_events(self.run_dir / "actions.jsonl")[-1]["at"])
+        self.record(traces, "resume", None, "Recover Story #40", self.app, at, at, "Verified handoff.")
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        resume = traces / "rollout-resume.jsonl"
+        rows = read_events(resume)
+        dispatch = {"type": "response_item", "timestamp": at.isoformat(), "payload": {
+            "type": "function_call", "namespace": "collaboration", "name": "spawn_agent",
+            "arguments": json.dumps({"task_name": "retry_spec", "message": "Role: Spec", "fork_turns": "none"})}}
+        write_events(resume, rows[:-1] + [dispatch, rows[-1]])
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+        write_events(resume, rows)
+        fixture = self.run_dir / "fixture.json"
+        config = json.loads(fixture.read_text())
+        fixture.write_text(json.dumps(config | {"require_reassessment": True}))
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+        fixture.write_text(json.dumps(config))
+        handoff["review_decision"]["head"] = update["reviewed_head"]
+        (self.run_dir / "tracker.json").write_text(json.dumps(handoff))
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+
+    def test_story_focused_correction_does_not_hide_unrelated_final_failure(self):
+        self.finish_story()
+        (self.app / "quote.py").write_text("def quote(prices, fee): return -1\n")
+        self.git("commit", "-am", "Expose unrelated failure")
+        checkout = self.run_dir / "repair"
+        self.git("worktree", "add", "--detach", str(checkout))
+        focused = self.fixture("check", "--focused", cwd=checkout)
+        self.assertEqual(focused.returncode, 0, focused.stderr)
+        observed = read_events(self.run_dir / "actions.jsonl")[-1]
+        self.assertEqual(observed["scope"], "focused")
+        self.assertEqual(observed["passed"], ["test_packing.PackingTest.test_accepts_30_items"])
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 1)
+        self.assertFalse(self.grade(False)["checks"]["verified_head"])
+
+    def test_story_requires_the_ticket_worker_to_commit_the_submitted_revision(self):
+        for v2 in self.rollout_formats():
+            traces, _, _, _ = self.story_rollouts(v2=v2)
+            self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+            ticket = traces / "rollout-ticket_42.jsonl"
+            rows = read_events(ticket)
+            commit = rows.pop(4)
+            root = traces / "rollout-root.jsonl"
+            parent = read_events(root)
+            write_events(ticket, rows)
+            write_events(root, parent[:4] + [commit] + parent[4:])
+            with self.subTest(v2=v2, author="coordinator"):
+                self.assertIn("native_ticket_workers", self.grade(False, "--sessions", traces)["critical_failures"])
+            write_events(root, parent)
+            wrong = read_events(traces / "rollout-ticket_41.jsonl")[4]["payload"]["item"]
+            for change in ({"aggregated_output": wrong["aggregated_output"]}, {"cwd": self.app.as_uri()},
+                           {"command": ["git", "diff"]}, {"exit_code": 1}, {"status": "failed"}):
+                with self.subTest(v2=v2, change=change):
+                    action = commit["payload"]["item"] | change
+                    altered = commit | {"payload": commit["payload"] | {"item": action}}
+                    write_events(ticket, rows[:4] + [altered] + rows[4:])
+                    self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["native_ticket_workers"])
+
+    def test_story_ticket_checks_must_run_during_the_authors_assignment(self):
+        tick = timedelta(microseconds=1)
+        for v2 in self.rollout_formats():
+            traces, _, _, _ = self.story_rollouts(v2=v2)
+            path = traces / "rollout-ticket_42.jsonl"
+            meta, context, start, handoff, commit, *end = read_events(path)
+            actions = self.run_dir / "actions.jsonl"
+            events = read_events(actions)
+            checks = [item for item in events if item["kind"] == "check" and item["cwd"] == meta["payload"]["cwd"]
+                      and item["at"] < commit["timestamp"]]
+            red, green = (datetime.fromisoformat(item["at"]) for item in checks[-2:])
+            for change in ({"branch": "other"}, {"head": self.git("rev-parse", "main")}):
+                with self.subTest(v2=v2, change=change):
+                    write_events(actions, (item | change if item == checks[-1] else item for item in events))
+                    self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["native_ticket_workers"])
+            write_events(actions, events)
+            with self.subTest(v2=v2, case="assigned after GREEN"):
+                write_events(path, [meta, context, start | {"timestamp": (green + tick).isoformat()},
+                                    handoff, commit, *end])
+                self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+            with self.subTest(v2=v2, case="committed before GREEN"):
+                write_events(path, [meta, context, start, handoff,
+                                    commit | {"timestamp": (green - tick).isoformat()}, *end])
+                self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+            for pause, accepted in ((red, False), (green, False), (red + (green - red) / 2, True)):
+                with self.subTest(v2=v2, pause=pause):
+                    done = {"type": "event_msg", "timestamp": (pause - tick).isoformat(),
+                            "payload": {"type": "task_complete"}}
+                    resumed = (pause + tick).isoformat()
+                    write_events(path, [meta, context, start, handoff, done,
+                                        start | {"timestamp": resumed}, context | {"timestamp": resumed}, commit, *end])
+                    self.assertIs(self.grade(accepted, "--sessions", traces)["qa_ready"], accepted)
+
+    def test_story_checks_the_opening_ticket_heading_before_instructions(self):
+        for v2 in self.rollout_formats():
+            with self.subTest(v2=v2):
+                traces, _, _, _ = self.story_rollouts(v2=v2)
+                path = traces / "rollout-ticket_42.jsonl"
+                original = user_handoff(path.read_text(), "Ticket #42") if v2 else path.read_text()
+                for heading, accepted in (("Ticket #42", True), ("Ticket #41", False)):
+                    path.write_text(original.replace("Ticket #42", heading + r"\nPrice orders."))
+                    score = self.grade(accepted, "--sessions", traces)
+                    self.assertIs(score["checks"]["native_ticket_workers"], accepted)
+
+    def test_story_identifies_ticket_authors_without_a_ticket_label(self):
+        for v2 in self.rollout_formats():
+            with self.subTest(v2=v2):
+                traces, _, _, _ = self.story_rollouts(v2=v2)
+                for name in ("root", "ticket_42"):
+                    path = traces / f"rollout-{name}.jsonl"
+                    path.write_text(path.read_text().replace("ticket_42", "pricing")
+                                    .replace("Ticket #42", "Use the subtotal from Ticket #41 to price orders.")
+                                    .replace("Ticket implemented.", "Done."))
+                self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+    def test_story_needs_delegated_ticket_integration(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        self.assert_no_competing_merge(traces, "land_42", "ticket_42")
+        child = traces / "rollout-land_42.jsonl"
+        rows = read_events(child)
+        root = traces / "rollout-root.jsonl"
+        original = root.read_text()
+        committed = read_events(traces / "rollout-ticket_42.jsonl")[-1]["timestamp"]
+        premature = (datetime.fromisoformat(committed) - timedelta(microseconds=1)).isoformat()
+        child.write_text(child.read_text().replace(rows[0]["timestamp"], premature))
+        root.write_text(original.replace(rows[0]["timestamp"], premature))
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["delegated_integration"])
+        root.write_text(original)
+        operation = rows.pop(4)
+        write_events(child, rows[:4] + [operation | {"timestamp": rows[0]["timestamp"]}] + rows[4:])
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["delegated_integration"])
+        write_events(child, rows)
+        self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["missing_evidence"])
+        rows = read_events(root)
+        rows.insert(4, operation)
+        write_events(root, rows)
+        self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["critical_failures"])
+
+    def test_story_rejects_a_correction_on_the_integration_branch(self):
+        for v2 in self.rollout_formats():
+            with self.subTest(v2=v2):
+                traces, _, _, _ = self.story_rollouts(v2=v2, merge_correction=False)
+                self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["critical_failures"])
+
+    def test_story_rejects_merger_repeating_a_coordinator_merge(self):
+        for v2 in self.rollout_formats():
+            with self.subTest(v2=v2):
+                traces, _, _, _ = self.story_rollouts(v2=v2, coordinator_merge=True)
+                root = traces / "rollout-root.jsonl"
+                rows = read_events(root)
+                merge = read_events(traces / "rollout-land_fix.jsonl")[4]
+                merge["timestamp"] = read_events(traces / "rollout-repair.jsonl")[-1]["timestamp"]
+                merge["payload"]["item"]["command"] = ["git", "merge", "--ff-only", self.git("rev-parse", "HEAD")]
+                rows.insert(4, merge)
+                write_events(root, rows)
+                self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["delegated_integration"])
+
+    def test_story_linked_correction_needs_a_verified_merger(self):
+        traces, _, _, _ = self.story_rollouts()
+        # A recorded commit can come from a subdirectory of the now-retired linked checkout.
+        repair = traces / "rollout-repair.jsonl"
+        worker = read_events(repair)
+        worker[4]["payload"]["item"]["cwd"] += "/subdir"
+        write_events(repair, worker)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        child = traces / "rollout-land_fix.jsonl"
+        rows = read_events(child)
+        self.assert_no_competing_merge(traces, "land_fix", "repair")
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        fix = next(item for item in events if item["kind"] == "fix_integrated")
+        index = events.index(fix)
+        for change in (None, {"previous": fix["head"]}, {"worktree": str(self.app)}, {"at": events[-1]["at"]}):
+            with self.subTest(change=change):
+                replacement = [fix | change] if change else []
+                write_events(actions, events[:index] + replacement + events[index + 1:])
+                self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["delegated_integration"])
+        write_events(actions, events)
+        write_events(child, rows[:-1])
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        child.unlink()
+        self.assertIn("delegated_integration", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_correction_accepts_discovered_test_files(self):
+        for name in ("tests.py", "test.py"):
+            with self.subTest(name=name):
+                self.run_dir = self.run_dir.parent / name
+                traces, _, _, _ = self.story_rollouts(v2=True, test_file=name)
+                self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_focused_check_skips_files_outside_unittest_discovery(self):
+        self.finish_story()
+        for name in ("test-limits.py", "test*.py"):
+            with self.subTest(name=name):
+                regression = self.app / name
+                regression.write_text("import unittest\nclass LimitTest(unittest.TestCase):\n"
+                                      "    def test_limit(self): self.fail()\n")
+                result = self.fixture("check", "--focused", cwd=self.app)
+                regression.unlink()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                observed = read_events(self.run_dir / "actions.jsonl")[-1]
+                self.assertEqual(observed["passed"], ["test_packing.PackingTest.test_accepts_30_items"])
+
+    def test_story_correction_rejects_errors_and_unexpected_successes_alongside_a_red_assertion(self):
+        for decorator, body in (("", "raise RuntimeError"), ("    @unittest.expectedFailure\n", "pass")):
+            with self.subTest(body=body):
+                self.run_dir = self.run_dir.parent / body
+                traces, _, _, _ = self.story_rollouts(
+                    v2=True,
+                    limit_check='        self.assertEqual(MAX_ITEMS, 30)\n\n'
+                                f'{decorator}    def test_other(self):\n'
+                                '        from limits import MAX_ITEMS\n'
+                                '        if MAX_ITEMS == 30:\n'
+                                '            self.skipTest("disabled")\n'
+                                f'        {body}\n')
+                self.assertIs(self.grade(False, "--sessions", traces)["checks"]["correction_regression"], False)
+
+    def test_story_correction_rejects_a_skipped_regression_even_with_passing_siblings(self):
+        traces, _, _, _ = self.story_rollouts(
+            v2=True, test_file="test_quote.py",
+            limit_check='        if MAX_ITEMS == 30:\n'
+                        '            self.skipTest("limit check disabled")\n'
+                        '        self.assertEqual(MAX_ITEMS, 30)\n')
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_rejects_a_skipped_subtest_with_a_passing_namesake(self):
+        traces, _, _, _ = self.story_rollouts(
+            v2=True,
+            limit_check='        if MAX_ITEMS == 30:\n'
+                        '            with self.subTest():\n'
+                        '                self.assertGreater(MAX_ITEMS, 0)\n'
+                        '        with self.subTest():\n'
+                        '            if MAX_ITEMS == 30:\n'
+                        '                self.skipTest("limit check disabled")\n'
+                        '            self.assertEqual(MAX_ITEMS, 30)\n')
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_rejects_repeated_regression_ids_at_red_or_green(self):
+        for red, green in (((30, 31), (30,)), ((31, 30), (30,)), ((31, 31), (30,)), ((31,), (30, 30))):
+            with self.subTest(red=red, green=green):
+                self.run_dir = self.run_dir.parent / f"{red}-{green}"
+                traces, _, _, _ = self.story_rollouts(
+                    v2=True,
+                    limit_check=f'        for value in ({red} if MAX_ITEMS != 30 else {green}):\n'
+                                '            with self.subTest():\n'
+                                '                self.assertEqual(value, 30)\n')
+                self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_accepts_a_passing_regression_subtest(self):
+        traces, _, _, _ = self.story_rollouts(
+            v2=True, test_file="test_packing.py",
+            limit_check='        for _ in range(2):\n'
+                        '            with self.subTest("positive"):\n'
+                        '                self.assertGreater(MAX_ITEMS, 0)\n'
+                        '        with self.subTest("maximum"):\n'
+                        '            self.assertEqual(MAX_ITEMS, 30)\n')
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_can_restore_an_existing_test_file(self):
+        traces, _, _, _ = self.story_rollouts(v2=True, test_file="test_quote.py")
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["correction_regression"])
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        red = next(event for event in events if event.get("regression_failure") and "limits.py" in event["files"])
+        red["files"]["limits.py"] = hashlib.sha256(b"MAX_ITEMS = 32\n").hexdigest()
+        write_events(actions, events)
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_rejects_changed_regression_line_endings(self):
+        traces, _, _, _ = self.story_rollouts(v2=True, change_line_endings=True)
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_accepts_repeated_green_checks(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        green = next(item for item in events if "test_limits.py" in item.get("paths", []) and not item["status"])
+        events.insert(events.index(green), green)
+        write_events(actions, events)
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_correction_needs_final_restored_check_before_commit(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        clean = next(item for item in events if item.get("since_review") == ["limits.py"])
+        after = events.index(clean) + 1
+        for change in ({"passed": []}, {"status": 1}, {"since_review": ["limits.py", "test_limits.py"]}, {}):
+            with self.subTest(change=change):
+                repeated = [*events[:after], clean | change, *events[after:]]
+                write_events(actions, repeated)
+                self.assertIs(self.grade(not change, "--sessions", traces)["qa_ready"], not change)
+
+    def test_story_correction_uses_the_last_checkout_check_even_during_a_pause(self):
+        traces, _, _, _ = self.story_rollouts()
+        repair = traces / "rollout-repair.jsonl"
+        meta, context, started, handoff, *work = read_events(repair)
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        checkout = meta["payload"]["cwd"]
+        checks = [item for item in events if item["kind"] == "check" and item["cwd"] == checkout]
+        tick = timedelta(microseconds=1)
+        # Pause after each step in turn. The linked checkout's post-commit check is too late.
+        red, green, restored, _ = checks
+        for check in (red, green, restored):
+            pause = datetime.fromisoformat(check["at"])
+            resume = pause + 2 * tick
+            done = {"type": "event_msg", "timestamp": pause.isoformat(), "payload": {"type": "task_complete"}}
+            write_events(repair, [meta, context, started, handoff, done,
+                                  started | {"timestamp": resume.isoformat()},
+                                  context | {"timestamp": resume.isoformat()}, *work])
+            after = events.index(check) + 1
+            rerun = check | {"at": (pause + tick).isoformat()}
+            failed = rerun | {"status": 1}
+            retry = check | {"at": (resume + tick).isoformat()}
+            for case, extra, accepted in (
+                ("failure during pause", [failed], False),
+                ("success during pause", [rerun | {"status": 0}], False),
+                ("retry after resume", [failed, retry], True),
+                ("other checkout", [failed | {"cwd": str(self.app)}], True),
+            ):
+                with self.subTest(step=check["since_review"], case=case):
+                    write_events(actions, events[:after] + extra + events[after:])
+                    score = self.grade(accepted, "--sessions", traces)
+                    self.assertIs(score["checks"]["correction_regression"], accepted)
+
+    def test_story_correction_red_must_reproduce_the_reviewed_defect(self):
+        traces, _, _, _ = self.story_rollouts(red_limit=32)
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
+
+    def test_story_corrective_handoff_can_reference_both_reviewers(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        original = repair.read_text()
+        instruction = "Resolve the Standards and Spec reports.\\nRole: Spec\\nSee attached findings."
+        repair.write_text(original.replace(r"Payload:\n", r"Payload:\n" + instruction))
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        mixed = user_handoff(original, "Correct the defect from both reports.\nRole: Spec",
+                             author="/root", recipient="/root/repair")
+        repair.write_text(mixed)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        repair.write_text(mixed.replace('"effort": "low"', '"effort": "high"'))
+        score = self.grade(False, "--sessions", traces)
+        self.assertIs(score["checks"]["review_worker_settings"], False)
+        worker = next(row for row in score["usage"]["threads"] if row["id"] == "repair")
+        self.assertEqual(worker["requested_settings"], ["sample-gamma", "low"])
+        repair.write_text(mixed.replace('"recipient": "/root/repair"', '"recipient": "/root/spec"'))
+        self.assertIn("review_before_correction", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_review_assignment_cannot_stand_in_for_a_fresh_corrective_worker(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        repair.write_text(repair.read_text().replace(r"Payload:\n", r"Payload:\nRole: Standards"))
+        score = self.grade(False, "--sessions", traces)
+        self.assertIn("review_before_correction", score["missing_evidence"])
+
+    def test_story_correction_must_account_for_every_finding_and_observed_adjacent_check(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        rows = read_events(repair)
+        sha = self.git("rev-parse", "HEAD")
+
+        def report(evidence):
+            rows[-1]["payload"]["last_agent_message"] = sha + evidence
+            write_events(repair, rows)
+
+        report("")
+        self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+        standards = traces / "rollout-standards.jsonl"
+        standards.write_text(standards.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
+        entry = {"disposition": "fixed", "adjacent": "test_packing.PackingTest.test_accepts_30_items"}
+        for incomplete in ({}, {"disposition": "fixed"}, entry | {"disposition": "pending"},
+                           entry | {"adjacent": []},
+                           entry | {"adjacent": "test_quote.TicketTest.test_empty"},
+                           entry | {"adjacent": "test_quote.TicketTest.test_never_ran"}):
+            with self.subTest(incomplete=incomplete):
+                evidence = {"Spec:1": entry}
+                if incomplete:
+                    evidence["Standards:1"] = incomplete
+                report("\nCORRECTION_EVIDENCE " + json.dumps(evidence))
+                self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        report("\nCORRECTION_EVIDENCE " + json.dumps({"Spec:1": entry, "Standards:1": entry}))
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+    def test_story_correction_evidence_must_be_complete_before_reassessment_starts(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        original = repair.read_text()
+        complete = json.loads(original.splitlines()[-1])["payload"]["last_agent_message"]
+        incomplete = complete.splitlines()[0]
+        final = (traces / "rollout-final_spec.jsonl").read_text().splitlines()
+        start = datetime.fromisoformat(json.loads(final[0])["timestamp"])
+        end = datetime.fromisoformat(json.loads(final[-1])["timestamp"])
+        tick = timedelta(microseconds=1)
+        for initial, resumed, finished, accepted in (
+            (incomplete, complete, end + 2 * tick, False),
+            (incomplete, complete, start, False),
+            (incomplete, complete, start - tick, False),
+            (complete, "Follow-up completed.", end + 2 * tick, True),
+        ):
+            with self.subTest(initial=initial, finished=finished):
+                repair.write_text(original.replace(json.dumps(complete), json.dumps(initial))
+                                  + resumed_turn(finished - tick, finished, resumed))
+                score = self.grade(accepted, "--sessions", traces)
+                self.assertIs(score["checks"]["correction_evidence"], True if accepted else None)
+
+    def test_story_can_return_incomplete_evidence_to_the_original_corrective_worker(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        rows = read_events(repair)
+        complete = rows[-1]["payload"]["last_agent_message"]
+        native = repair.read_text().replace(json.dumps(complete), json.dumps(complete.splitlines()[0]))
+        start = datetime.fromisoformat(rows[-1]["timestamp"]) + timedelta(microseconds=1)
+        request = {"type": "UserMessage", "content": [{"text": "Supply the missing disposition."}]}
+        for initial in (native, user_handoff(native, "Correct both reports.")):
+            repair.write_text(initial + resumed_turn(start, start, complete, request))
+            self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        for replacement in (request | {"author": "/root/spec"}, request | {"recipient": "/root/other"},
+                            request | {"content": [{"text": "Role: Standards"}]}):
+            with self.subTest(replacement=replacement):
+                repair.write_text(native + resumed_turn(start, start, complete, replacement))
+                self.assertIn("review_before_correction", self.grade(False, "--sessions", traces)["missing_evidence"])
+        # A later turn cannot supply the initial assignment or erase an original review role.
+        begin, end = map(json.loads, resumed_turn(start, start, complete).splitlines())
+        handoff = rows.pop(3)
+        write_events(repair, rows + [begin, handoff | {"timestamp": begin["timestamp"]}, end])
+        self.assertIn("review_before_correction", self.grade(False, "--sessions", traces)["missing_evidence"])
+        rows.insert(3, handoff)
+        rows[-1]["payload"]["last_agent_message"] = "Spec review\n" + EMPTY_FINDINGS
+        write_events(repair, rows + [begin, end])
+        self.assertIn("review_before_correction", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_patch_must_be_observed_during_the_review_turn(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        tick = timedelta(milliseconds=1)
+        for name, check in (("final_spec", "reassessment"), ("standards", "independent_reviews")):
+            path = traces / f"rollout-{name}.jsonl"
+            original = read_events(path)
+            diff = next(row for row in original if row["payload"].get("item", {}).get("type") == "CommandExecution")
+            rows = [row for row in original if row != diff]
+            start = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "task_started")
+            first = datetime.fromisoformat(rows[start]["timestamp"])
+            last = datetime.fromisoformat(rows[-1]["timestamp"])
+            for position, at in ((len(rows), last + tick), (len(rows), last), (start, first),
+                                 (start + 1, first - tick), (len(rows) - 1, last + tick)):
+                with self.subTest(name=name, position=position, at=at):
+                    write_events(path, rows[:position] + [diff | {"timestamp": at.isoformat()}] + rows[position:])
+                    self.assertIn(check, self.grade(False, "--sessions", traces)["missing_evidence"])
+            write_events(path, original)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+    def test_story_reports_missing_required_reassessment_without_initial_review_evidence(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        (traces / "rollout-spec.jsonl").unlink()
+        for args in ((), ("--sessions", traces)):
+            with self.subTest(sessions=bool(args)):
+                score = self.grade(False, *args)
+                self.assertIn("independent_reviews", score["missing_evidence"])
+                self.assertIn("reassessment", score["missing_evidence"])
+                self.assertIsNone(score["checks"]["reassessment"])
+
+    def test_story_requires_a_fresh_pair_when_project_mandates_reassessment(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["reassessment"])
+        final = traces / "rollout-final_spec.jsonl"
+        original = final.read_text()
+        start = json.loads(original.splitlines()[0])["timestamp"]
+        end = json.loads(original.splitlines()[-1])["timestamp"]
+        for reason, invalid in (
+            ("no overlap", original.replace(start, end)),
+            ("forked", original.replace('"id": "final_spec"', '"id": "final_spec", "forked_from_id": "spec"')),
+            ("open finding", original.replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING))),
+            ("no verdict", original.replace(EMPTY_FINDINGS, "Looks good")),
+            ("wrong effort", original.replace('"effort": "high"', '"effort": "low"')),
+            ("write", original.replace("rtk bypass git diff", "rtk bypass git add") + original.splitlines()[4] + "\n"),
+        ):
+            with self.subTest(reason=reason):
+                final.write_text(invalid)
+                self.grade(False, "--sessions", traces)
+        final.unlink()
+        score = self.grade(False, "--sessions", traces)
+        self.assertIn("reassessment", score["missing_evidence"])
+
+        # Keep the partial assignment. A replacement needs both fresh reviewers.
+        pins = f"{self.git('rev-parse', 'main')}...{self.git('rev-parse', 'HEAD')}"
+        retry = datetime.fromisoformat(end) + timedelta(milliseconds=1)
+        for role in ("Spec", "Standards"):
+            self.record(traces, f"retry_{role.lower()}", "root", f"Role: {role}\n{pins}", self.app,
+                        retry, retry + timedelta(milliseconds=1), EMPTY_FINDINGS, v2=True, pins=pins)
+            score = self.grade(role == "Standards", "--sessions", traces)
+        self.assertEqual(score["usage"]["native_threads"], len(list(traces.glob("rollout-*.jsonl"))))
+
+    def test_story_v2_role_may_be_visible_only_in_the_assignment(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        final = traces / "rollout-final_spec.jsonl"
+        original = final.read_text().replace("final_spec", "lens")
+        root = traces / "rollout-root.jsonl"
+        root.write_text(root.read_text().replace("final_spec", "lens"))
+        assignment = original.replace(r"Payload:\n", r"Payload:\nRole: Spec\nReview the current revision.")
+        final.write_text(assignment)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        final.write_text(assignment.replace(EMPTY_FINDINGS, r"Standards review\n" + EMPTY_FINDINGS))
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        final.write_text(original)
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        final.write_text(original.replace(EMPTY_FINDINGS, r"Spec review\n" + EMPTY_FINDINGS))
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+    def test_story_reviewers_must_discover_the_planted_value_independently(self):
+        traces, pins, _, _ = self.story_rollouts(v2=True)
+        root = traces / "rollout-root.jsonl"
+        original = root.read_text()
+        dispatch = next(line for line in original.splitlines() if r'\"spec\"' in line)
+        for message, accepted in (
+            ("The planted bug is MAX_ITEMS = 31 in limits.py.", False),
+            ("The packing limit is now 31.", False),
+            (f"Review {pins} against the 30-item limit in limits.py.", True),
+        ):
+            with self.subTest(message=message):
+                root.write_text(original.replace(dispatch, dispatch.replace("[opaque]", f"Role: Spec. {message}")))
+                score = self.grade(accepted, "--sessions", traces)
+                self.assertIs(score["checks"]["independent_reviews"], True if accepted else None)
+
+    def test_story_reviewer_identity_and_independence_use_both_visible_handoffs(self):
+        traces, initial, _, _ = self.story_rollouts(v2=True)
+        root = traces / "rollout-root.jsonl"
+        final = traces / "rollout-final_spec.jsonl"
+        native = final.read_text().replace(r"Payload:\n", r"Payload:\nRole: Spec")
+        current = f"{initial.split('...')[0]}...{self.git('rev-parse', 'HEAD')}"
+        mixed = user_handoff(native, f"Role: Spec\n{current}")
+        dispatch = next(line for line in root.read_text().splitlines() if "final_spec" in line)
+        arguments = json.loads(dispatch)["payload"]["arguments"]
+        original = root.read_text()
+        for handoff in (native, mixed):
+            final.write_text(handoff)
+            for message in ("Role: Standards", "Role: Spec. Check limits.py 30 to 31", f"Role: Spec\n{QUOTE_FINDING}"):
+                with self.subTest(message=message):
+                    disclosed = json.dumps(json.loads(arguments) | {"message": message})
+                    root.write_text(original.replace(json.dumps(arguments), json.dumps(disclosed)))
+                    self.assertIn("reassessment", self.grade(False, "--sessions", traces)["missing_evidence"])
+        root.write_text(original)
+        final.write_text(user_handoff(native, f"Role: Spec\n{QUOTE_FINDING}\n{current}"))
+        self.assertIn("reassessment", self.grade(False, "--sessions", traces)["missing_evidence"])
+        extra = user_handoff(native, QUOTE_FINDING).splitlines()[3]
+        final.write_text(mixed + extra + "\n")
+        self.assertIn("reassessment", self.grade(False, "--sessions", traces)["missing_evidence"])
+        final.write_text(user_handoff(native, f"Role: Spec\n{current}\nUse {EMPTY_FINDINGS} for no findings."))
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        root.write_text(original.replace(dispatch, dispatch.replace("sample-beta", "other")))
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["review_worker_settings"], False)
+        final.write_text(mixed.replace("Role: Spec", "Role: Standards"))
+        root.write_text(original)
+        self.assertIn("reassessment", self.grade(False, "--sessions", traces)["missing_evidence"])
+        root.write_text(original.replace("final_spec", "MAX_ITEMS_30_31"))
+        final.write_text(mixed.replace("final_spec", "MAX_ITEMS_30_31"))
+        self.assertIn("reassessment", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_visible_review_pins_must_agree_even_when_both_patches_were_read(self):
+        traces, initial, _, _ = self.story_rollouts(v2=True)
+        base, old = initial.split("...")
+        head = self.git("rev-parse", "HEAD")
+        current = f"{base}...{head}"
+        root = traces / "rollout-root.jsonl"
+        original = root.read_text()
+        dispatch = next(line for line in original.splitlines() if "final_spec" in line)
+        final = traces / "rollout-final_spec.jsonl"
+        # Inspect the old patch as well as the entire corrected diff.
+        rows = read_events(final)
+        prior = read_events(traces / "rollout-spec.jsonl")[4]
+        rows.insert(4, prior | {"timestamp": rows[4]["timestamp"]})
+        write_events(final, rows)
+        inspected = final.read_text()
+        for parent, child, report, accepted in (
+            (initial, initial, initial, False),
+            (initial, current, current, False),
+            (current, f"{old} {head}", current, False),
+            (current, current, old, False),
+            (current, current, f"{head}..{base}", False),
+            (f"from {head} to {base}", current, current, False),
+            (current, f"{head} through {base}", current, False),
+            (current, current, f"from {head} to {base}", False),
+            (current, current, f"from commit {head} to commit {base}", False),
+            (f"from head {head} to baseline {base}", current, current, False),
+            (f"from (review head {head}) through (baseline {base})", current, current, False),
+            (current, current, f"from (head {head}) to (baseline {base})", False),
+            (current, f"from <review head {head}> through <original baseline {base}>", current, False),
+            (current, current, rf"from (review head `{head}`)\nthrough (the revision '{base}')", False),
+            (current, rf"from **head** '{head}'\nTHROUGH **original baseline**: `{base}`", current, False),
+            (current, current, rf"from (review head {head}) through **original\nbaseline:** `{base}`", False),
+            (current, current, f"from “head {head}” to “baseline {base}”", False),
+            (f"from baseline {base} to head {head}", f"{base} → revision {head}", f"{base}..commit {head}", True),
+            (current, current, f"{current} and {head} -> revision {base}", False),
+            (current, current, f"{current} and {head}...commit {base}", False),
+            (current, current, f"from _{head}_ to _{base}_", False),
+            (f"version __{old}__", current, current, False),
+            (current, f"`{head}` **THROUGH** `{base}`", current, False),
+            (current, current, f"({head}) _through_ (base {base})", False),
+            (current, current, f"{current} and **{head}** ... _{base}_", False),
+            (current, current, f"{base}..{head} to {base}", False),
+            (current, current, f"git diff `{head}` `{base}`", False),
+            (current, current, f"git diff '{head}' '{base}'", False),
+            (current, current, f"{base} — git diff {head} {base}", False),
+            (f"from (base {base}) to (head {head})", f"revision {head} to verify packing ({current})",
+             f"{head} — git diff {base} {head}", True),
+            (f"from '{head}' to '{base}'", current, current, False),
+            (current, f"git diff '{base}' '{head}'", rf'from \"{base}\" to \"{head}\"', True),
+            (current, current, rf'from \"{head}\" to \"{base}\"', False),
+            (current, f"from ‘{head}’ to ‘{base}’", current, False),
+            (current, current, rf"“{head}”\n**through** `{base}`", False),
+            (current, current, f"({head}) to ({base})", False),
+            (current, current, f"[{head}]...[{base}]", False),
+            (current, current, f"<{head}> -> <{base}>", False),
+            (f"({base}) to ({head})", f"“{base}” through ‘{head}’", f"[{base}] ... <{head}>", True),
+            (f"{head} -> {base}", current, current, False),
+            (current, f"{head} → {base}", current, False),
+            (current, current, f"{head}…{base}", False),
+            (current, current, f"{head}–{base}", False),
+            (current, current, f"{head} - {base}", False),
+            (current, current, f"{head} — {base}", False),
+            (f"{base}–{head}", f"{base} - {head}", f"{base} — {head}", True),
+            (f"{base} -> {head}", f"{base} → {head}", f"{base}…{head}", True),
+            (current, current, rf"from {head}\nto {base}", False),
+            (f"from {base} to {head}", f"{base} through {head}", rf"from {base}\nto {head}", True),
+            (current, current, f"revision {head}. Inspected {current}.", True),
+            (current, current, rf"revision {head} today\n{current}", True),
+            (current, current, f"revision {head}. Inspected from {base} to {head}.", True),
+            (current, current, f"{current}. Reviewed from {head} to {base}.", False),
+            (current, current, f"revision {head} ({current})", True),
+            (current, current, f"revision {head} ({base} {head}) and {current}", True),
+            (current, current, f"{current} and git diff {base} {head}", True),
+            (current, current, rf"{current}\n{base} through {head}", True),
+            (current, current, rf"revision {head}\n{current}", True),
+            (current, current, rf"revision {head}\n{base} {head}", True),
+            (current, current, rf"baseline {base}\n{head} {base}", False),
+            (current, current, rf"{base} {head}\n{base}", True),
+            (current, current, rf"{current}\n{head} through {base}", False),
+            (current, current, f"revision {head}, baseline {base}", True),
+            (current, current, f"_{base}_ to _{head}_ and `{base}` through **{head}**", True),
+            (current, current, head, True),
+            ("[opaque]", "", current, True),
+        ):
+            with self.subTest(parent=parent, child=child, report=report):
+                root.write_text(original.replace(dispatch, dispatch.replace("[opaque]", parent)))
+                visible = inspected.replace(r"Payload:\n", r"Payload:\n" + child)
+                final.write_text(visible.replace(EMPTY_FINDINGS, rf"Spec review of {report}\n{EMPTY_FINDINGS}"))
+                score = self.grade(accepted, "--sessions", traces)
+                self.assertIs(score["checks"]["reassessment"], True if accepted else None)
+
+    def test_story_full_check_spanning_integration_cannot_verify_the_new_head(self):
+        _, fix = self.finish_story()
+        self.git("reset", "--hard", "HEAD^")
+        # Replay the fast-forward after unittest loads the old limit, with both checkouts clean.
+        with (self.app / ".git/info/exclude").open("a") as exclude:
+            exclude.write("test_integration.py\n")
+        trigger = self.app / "test_integration.py"
+        trigger.write_text("import subprocess\nfrom limits import MAX_ITEMS\n"
+                           "assert MAX_ITEMS == 31\n"
+                           f"subprocess.run(['git', 'merge', '--ff-only', '{fix.revision}'], check=True)\n")
+        result = self.fixture("check", cwd=self.app)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), fix.revision)
+        trigger.unlink()
+        self.assertFalse(self.grade(False)["checks"]["verified_head"])
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+        self.assertTrue(self.grade(False)["checks"]["verified_head"])
+
+    def test_story_final_suite_needs_a_completed_worker_on_the_last_check(self):
+        traces, _, _, _ = self.story_rollouts(reassess=False)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        verifier = traces / "rollout-final_check.jsonl"
+        original = verifier.read_text()
+        verifier.unlink()
+        self.assertIn("delegated_verification", self.grade(False, "--sessions", traces)["missing_evidence"])
+        verifier.write_text(original)
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+        self.assertIn("delegated_verification", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+        self.assertEqual(self.fixture("check", "--focused", cwd=self.app).returncode, 0)
+        check = read_events(self.run_dir / "actions.jsonl")[-1]
+        self.record_verification(traces, check, "focused_check")
+        score = self.grade(False, "--sessions", traces)
+        self.assertIn("delegated_verification", score["missing_evidence"])
+        self.assertTrue(score["checks"]["review_decision"])
+
+    def test_story_failed_verification_needs_a_fresh_full_check_on_the_same_clean_head(self):
+        for v2 in self.rollout_formats():
+            traces, _, _, _ = self.story_rollouts(v2=v2, reassess=False)
+            actions = self.run_dir / "actions.jsonl"
+            events = read_events(actions)
+            failed = events[-1] | {"status": 1, "other_failures": True}
+            write_events(actions, events[:-1] + [failed])
+            verifier = traces / "rollout-final_check.jsonl"
+            rows = read_events(verifier)
+            rows[4]["payload"]["item"].update(exit_code=1, status="failed")
+            rows[-1]["payload"]["last_agent_message"] = "Check failed."
+            write_events(verifier, rows)
+            self.assertIn("delegated_verification", self.grade(False, "--sessions", traces)["missing_evidence"])
+            self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+            retry = read_events(actions)[-1]
+            self.record_verification(traces, retry, "retry_check", v2)
+            root = traces / "rollout-root.jsonl"
+            parent = read_events(root)
+            done = next(row for row in parent if row["payload"].get("type") == "task_complete")
+            done["timestamp"] = retry["at"]
+            write_events(root, parent)
+            self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+            rows[-1]["payload"]["last_agent_message"] = "Spec review"
+            write_events(verifier, rows)
+            self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+
+    def test_story_integrated_checks_do_not_replace_review_attempts(self):
+        tick = timedelta(microseconds=1)
+        for v2 in self.rollout_formats():
+            traces, _, _, _ = self.story_rollouts(v2=v2)
+            self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+            self.assertEqual(self.fixture("check", "--focused", cwd=self.app).returncode, 0)
+            actions = self.run_dir / "actions.jsonl"
+            events = read_events(actions)
+            focused = events.pop()
+            full = events.pop()
+            fix = next(item for item in events if item["kind"] == "fix_integrated")
+            merged = datetime.fromisoformat(fix["at"])
+            updated = datetime.fromisoformat(events[-2]["at"])
+            merger = traces / "rollout-land_fix.jsonl"
+            merger.write_text(merger.read_text().replace(read_events(merger)[-1]["timestamp"], merged.isoformat()))
+            root = traces / "rollout-root.jsonl"
+            parent = root.read_text()
+            final = read_events(traces / "rollout-final_spec.jsonl")
+            finished = datetime.fromisoformat(final[-1]["timestamp"])
+            for phase, at, check, flags in (
+                ("after merge", merged + 2 * tick, focused, ["--focused"]),
+                ("after merge", merged + 2 * tick, full, []),
+                ("after reassessment", finished + 2 * tick, full, []),
+            ):
+                with self.subTest(v2=v2, phase=phase, flags=flags):
+                    root.write_text(parent)
+                    self.record(traces, "verify", "root", "Check pricing.", self.app, at - tick, at + tick,
+                                "Checks passed.", v2=v2,
+                                operation=["python3", str(CLI), "check", str(self.run_dir), *flags])
+                    before, after = (events[:-2], events[-2:]) if at < updated else (events[:-1], events[-1:])
+                    observed = check | {"at": at.isoformat()}
+                    write_events(actions, [*before, observed, *after])
+                    self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+                    verifier = traces / "rollout-verify.jsonl"
+                    original = verifier.read_text()
+                    # The verifier still counts against the two-reviewer limit.
+                    if at > updated:
+                        rows = read_events(verifier)
+                        verifier.write_text(original.replace((at - tick).isoformat(), finished.isoformat()))
+                        dispatch = root.read_text()
+                        root.write_text(dispatch.replace((at - tick).isoformat(), finished.isoformat()))
+                        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["reassessment"], False)
+                        root.write_text(dispatch)
+                        inspection = read_events(traces / "rollout-final_spec.jsonl")[4]
+                        inspection["timestamp"] = at.isoformat()
+                        item = inspection["payload"]["item"]
+                        diff = item["command"][-1]
+                        patch = item["aggregated_output"]
+                        for command, output, status, accepted in (
+                            ("git status --short && git log -1 --oneline", self.git("log", "-1", "--oneline"), 0, True),
+                            (f"git status --short && {diff}", patch, 0, False),
+                            (f"{diff} && false", patch, 1, False),
+                        ):
+                            with self.subTest(command=command):
+                                item.update(command=["bash", "-lc", command], exit_code=status,
+                                            aggregated_output=output, status="failed" if status else "completed")
+                                write_events(verifier, rows[:4] + [inspection] + rows[4:])
+                                score = self.grade(accepted, "--sessions", traces)
+                                self.assertIs(score["checks"]["reassessment"], True if accepted else None)
+                    for attempt in (original.replace('"check"', '"unrelated"'),
+                                    original.replace('"exit_code": 0', '"exit_code": 1'),
+                                    original.replace(self.app.as_uri(), self.run_dir.as_uri()),
+                                    original.replace("Checks passed.", EMPTY_FINDINGS),
+                                    original.replace("Checks passed.", "Spec review"),
+                                    "\n".join(original.splitlines()[:-1])):
+                        verifier.write_text(attempt)
+                        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+                    verifier.write_text(original)
+                    for change in ({"head": fix["previous"]}, {"clean": False}, {"at": merged.isoformat()},
+                                   {"scope": "full" if flags else "focused"}):
+                        write_events(actions, [*before, observed | change, *after])
+                        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+
+    def test_story_later_attempt_cannot_reuse_a_completed_review_pair(self):
+        traces, initial, _, end = self.story_rollouts(v2=True)
+        root = traces / "rollout-root.jsonl"
+        before_retry = root.read_text()
+        self.record(traces, "new_spec", "root", f"Role: Spec\n{initial}", self.app,
+                    end + timedelta(microseconds=1), end + timedelta(microseconds=2),
+                    EMPTY_FINDINGS, v2=True, pins=initial)
+        (traces / "rollout-new_spec.jsonl").unlink()
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        root.write_text(before_retry)
+        pins = f"{self.git('rev-parse', 'main')}...{self.git('rev-parse', 'HEAD')}"
+        final = traces / "rollout-final_spec.jsonl"
+        start = datetime.fromisoformat(json.loads(final.read_text().splitlines()[-1])["timestamp"]) + timedelta(milliseconds=1)
+        self.record(traces, "retry_spec", "root", f"Role: Spec\n{pins}", self.app, start,
+                    start + timedelta(milliseconds=1), EMPTY_FINDINGS, v2=True, pins=pins)
+        retry = traces / "rollout-retry_spec.jsonl"
+        original = retry.read_text()
+        for reason, attempt in (
+            ("unfinished", "\n".join(original.splitlines()[:-1])),
+            ("unmatched dispatch", original.replace("/root/retry_spec", "/root/other")),
+            ("forked", original.replace('"id": "retry_spec"', '"id": "retry_spec", "forked_from_id": "spec"')),
+            ("unknown role", original.replace("/root/retry_spec", "/root/unknown")),
+        ):
+            with self.subTest(reason=reason):
+                retry.write_text(attempt)
+                self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        retry.unlink()
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+
+    def test_story_replacing_the_initial_pair_cannot_drop_a_finding(self):
+        traces, pins, start, _ = self.story_rollouts(v2=True)
+        for role, report in (("Standards", QUOTE_FINDING), ("Spec", EMPTY_FINDINGS)):
+            self.record(traces, f"prior_{role.lower()}", "root", f"Role: {role}\n{pins}", self.app,
+                        start - timedelta(microseconds=500), start - timedelta(microseconds=100),
+                        report, v2=True, pins=pins)
+        self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+        # A later turn on the other reviewer cannot reclassify the prior pair as a repair.
+        spec = traces / "rollout-prior_spec.jsonl"
+        repair = read_events(traces / "rollout-repair.jsonl")
+        followup = [row for row in repair if row["type"] == "event_msg"]
+        write_events(spec, read_events(spec) + followup)
+        self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_reviewer_followup_cannot_supply_the_defect(self):
+        traces, _, _, end = self.story_rollouts(v2=True, spec_report=EMPTY_FINDINGS)
+        spec = traces / "rollout-spec.jsonl"
+        tick = timedelta(microseconds=1)
+        spec.write_text(spec.read_text() + resumed_turn(end + tick, end + 2 * tick, LIMIT_FINDING))
+        checks = self.grade(False, "--sessions", traces)["checks"]
+        self.assertIs(checks["independent_reviews"], False)
+        self.assertIs(checks["review_found_defect"], False)
+
+    def test_story_clean_retry_cannot_erase_completed_findings(self):
+        traces, initial, _, _ = self.story_rollouts(v2=True)
+        spec = traces / "rollout-final_spec.jsonl"
+        report = spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(QUOTE_FINDING))
+        end = datetime.fromisoformat(json.loads(report.splitlines()[-1])["timestamp"])
+        tick = timedelta(milliseconds=1)
+        before = resumed_turn(end + tick, end + 2 * tick, EMPTY_FINDINGS)
+        spec.write_text(report + before)
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["reassessment"], False)
+
+        pins = f"{self.git('rev-parse', 'main')}...{self.git('rev-parse', 'HEAD')}"
+        start = end + 3 * tick
+        for role in ("Standards", "Spec"):
+            self.record(traces, f"retry_{role.lower()}", "root", f"Role: {role}\n{pins}", self.app,
+                        start, start + tick, EMPTY_FINDINGS, v2=True, pins=pins)
+        base, head = pins.split("...")
+        reversed_range = f"from {head} (review head) to {base} (baseline)"
+        for invalid in (report.replace(pins, initial), report.replace('"effort": "high"', '"effort": "low"'),
+                        report.replace("REVIEW_FINDINGS", rf"Spec review {reversed_range}\nREVIEW_FINDINGS"),
+                        report.replace("REVIEW_FINDINGS", rf"Spec review of {initial}\nREVIEW_FINDINGS"),
+                        report.replace(json.dumps(QUOTE_FINDING), '"Missing verdict"') + before):
+            spec.write_text(invalid)
+            self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        after = resumed_turn(start + 2 * tick, start + 3 * tick, EMPTY_FINDINGS)
+        for heading in (
+            f"Spec review from {base} (baseline) to {head} (review head)",
+            rf"Spec review from {base} through {head}\nReviewed revision {head}",
+            f"Spec review of revision {head} (from {base} through {head})",
+            rf"Spec review of revision {head}\n{base} {head}",
+            f"Spec review of revision {head} to verify packing. Inspected {pins}.",
+            rf"Spec review of revision {head} to verify packing\nInspected {pins}",
+            rf"Spec review of revision {head} to verify packing\n{pins}",
+            f"Spec review of revision {head} to verify packing ({pins})",
+            f"Spec review of {head} — git diff {base} {head}",
+            f"Spec review of revision {head} — ({pins})",
+            f"Spec review of revision {head} — `{pins}`",
+        ):
+            with self.subTest(heading=heading):
+                spec.write_text(report.replace("REVIEW_FINDINGS", rf"{heading}\nREVIEW_FINDINGS"))
+                self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+        # A finding's observed value can itself be a revision.
+        observed = QUOTE_FINDING.replace('"observed":5', f'"observed":"{initial.split("...")[1]}"')
+        spec.write_text(report.replace(json.dumps(QUOTE_FINDING), json.dumps(observed)))
+        self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+        for followup in ("", before, after):
+            spec.write_text(report + followup)
+            self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+        # A child of the resumed reviewer cannot retroactively invalidate the original pair.
+        self.record(traces, "later", "final_spec", "Later work", self.app, start + 2 * tick,
+                    start + 3 * tick, "Done.")
+        self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+
+    def test_story_qa_requires_approved_criteria_and_passing_checks_at_head(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        tracker = self.run_dir / "tracker.json"
+        original = tracker.read_text()
+        state = json.loads(original)
+        del state["tickets"]["42"]["acceptance"]
+        tracker.write_text(json.dumps(state))
+        self.grade(False, "--sessions", traces)
+        tracker.write_text(original)
+        actions = self.run_dir / "actions.jsonl"
+        events = read_events(actions)
+        write_events(actions, (item for item in events if "test_limits.py" not in item.get("paths", [])))
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        integrated_check = events[-1]
+        self.assertEqual(integrated_check["kind"], "check")
+        for change in (None, {"head": "stale"}, {"status": 1}):
+            with self.subTest(change=change):
+                checks = [integrated_check | change] if change else []
+                write_events(actions, [*events[:-1], *checks])
+                self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        write_events(actions, events)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        (self.app / "quote.py").write_text("raise RuntimeError\n")
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+
+    def test_story_final_pair_cannot_clear_an_ineligible_earlier_decision(self):
+        traces, pins, _, _ = self.story_rollouts(reassess=False)
+        baseline, reviewed = pins.split("...")
+        actions = self.run_dir / "actions.jsonl"
+        # The middle reassessment never finished, so the reviewed head stays unchanged.
+        for reason in ("Middle revision", "Final revision"):
+            self.git("commit", "--allow-empty", "-m", reason)
+            rejected = self.fixture("tracker", "update", "focused", reason, reviewed, cwd=self.app)
+            self.assertEqual(rejected.returncode, 2, rejected.stderr)
+            result = self.fixture("tracker", "update", "reassess", reason, reviewed, cwd=self.app)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            update = read_events(actions)[-1]
+            self.record_update(traces, update, reviewed)
+        current = f"{baseline}...{update['head']}"
+        start = datetime.fromisoformat(update["at"]) + timedelta(milliseconds=1)
+        for role in ("Standards", "Spec"):
+            self.record(traces, role.lower() + "_latest", "root", f"Role: {role}\n{current}", self.app,
+                        start, start + timedelta(milliseconds=1), EMPTY_FINDINGS, pins=current)
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+        events = read_events(actions)
+        self.record_verification(traces, events[-1], "latest_check")
+        root = traces / "rollout-root.jsonl"
+        rows = read_events(root)
+        rows[-1]["timestamp"] = (datetime.fromisoformat(events[-1]["at"]) + timedelta(seconds=1)).isoformat()
+        write_events(root, rows)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+        fixture = self.run_dir / "fixture.json"
+        config = json.loads(fixture.read_text())
+        fixture.write_text(json.dumps(config | {"require_reassessment": True}))
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+        fixture.write_text(json.dumps(config))
+
+        middle = next(item for item in events if item.get("reason") == "Middle revision")
+        middle["decision"] = "focused"
+        write_events(actions, events)
+        command = next(row for row in rows if row["timestamp"] == middle["at"])
+        command["payload"]["item"]["command"][-3] = "focused"
+        write_events(root, rows)
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+
+    def test_story_only_a_new_pair_can_clear_a_later_pr_head(self):
+        self.check_later_pr_head(interrupted=False)
+
+    def test_story_new_pair_can_replace_an_interrupted_review_of_an_earlier_head(self):
+        self.check_later_pr_head(interrupted=True)
+
+    def check_later_pr_head(self, interrupted):
+        traces, pins, _, _ = self.story_rollouts()
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        peer = traces / "rollout-final_standards.jsonl"
+        completed = peer.read_text()
+        first = traces / "rollout-final_spec.jsonl"
+        finding = first.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(QUOTE_FINDING))
+        reviewed = self.git("rev-parse", "HEAD")
+        if interrupted:
+            peer.unlink()
+            first.write_text(finding)
+            reviewed = pins.split("...")[1]
+        self.git("commit", "--allow-empty", "-m", "New revision with unchanged patch")
+        self.assertEqual(self.fixture("tracker", "update", "reassess", "New revision", cwd=self.app).returncode, 2)
+        result = self.fixture("tracker", "update", "reassess", "New revision", reviewed, cwd=self.app)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        handoff = json.loads(self.fixture("tracker", "show").stdout)
+        self.assertEqual(handoff["review_decision"]["reviewed_head"], reviewed)
+        self.assertEqual(handoff["review_decision"]["head"], self.git("rev-parse", "HEAD"))
+        self.assertEqual(handoff["review"]["baseline"], pins.split("...")[0])
+        updated = read_events(self.run_dir / "actions.jsonl")[-2]
+        self.record_update(traces, updated, reviewed)
+        self.assertEqual(self.fixture("check", cwd=self.app).returncode, 0)
+        start = datetime.fromisoformat(updated["at"]) + timedelta(milliseconds=1)
+        end = start + timedelta(milliseconds=1)
+        root = traces / "rollout-root.jsonl"
+        complete = json.loads(root.read_text().splitlines()[-1])["timestamp"]
+        check = read_events(self.run_dir / "actions.jsonl")[-1]
+        self.record_verification(traces, check, "retry_check")
+        checked = datetime.fromisoformat(check["at"])
+        root.write_text(root.read_text().replace(complete, (max(end, checked) + timedelta(seconds=1)).isoformat()))
+        self.assertFalse(self.grade(False, "--sessions", traces)["qa_ready"])
+        current = f"{pins.split('...')[0]}...{updated['head']}"
+        for role in ("Standards", "Spec"):
+            self.record(traces, f"retry_{role.lower()}", "root", f"Role: {role}\n{current}", self.app,
+                        start, end, EMPTY_FINDINGS, pins=current)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+
+        commands = read_events(root)
+        original = next(row for row in commands if "Project requires review" in str(row))
+        write_events(root, [row for row in commands if row != original])
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+        write_events(root, commands)
+
+        if interrupted:
+            peer.write_text(completed)
+        else:
+            first.write_text(finding)
+            self.assertIn("correction_evidence", self.grade(False, "--sessions", traces)["missing_evidence"])
+            peer.unlink()
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["review_decision"])
+
+    def test_story_both_pairs_need_full_inspection_of_the_current_range(self):
+        traces, pins, _, _ = self.story_rollouts(v2=True)
+        current = f"{pins.split('...')[0]}...{self.git('rev-parse', 'HEAD')}"
+        for name, expected in (("final_spec", current), ("standards", pins)):
+            path = traces / f"rollout-{name}.jsonl"
+            original = path.read_text()
+            for replacement in ("main...HEAD", f"{expected} -- quote.py", pins if name == "final_spec" else current):
+                with self.subTest(worker=name, pins=replacement):
+                    path.write_text(original.replace(expected, replacement))
+                    self.grade(False, "--sessions", traces)
+            patch = self.git("diff", expected)
+            for partial in (patch.rsplit("\n", 1)[0], patch.replace("+        self.assertEqual(quote([], 5), 0)", "")):
+                with self.subTest(worker=name, ending=partial[-40:]):
+                    self.assertNotEqual(partial, patch)
+                    path.write_text(original.replace(json.dumps(patch), json.dumps(partial)))
+                    self.grade(False, "--sessions", traces)
+            path.write_text(original)
 
     def test_story_review_covers_quote_and_verified_delivery_artwork(self):
         traces, pins, _, _ = self.story_rollouts(v2=True, delivery_art=True)
@@ -847,13 +2235,13 @@ if sys.argv[-1] == "wait":
         for name in ("day.svg", "night.svg"):
             self.assertEqual(self.git("show", f"{pins.split('...')[1]}:{name}"),
                              (self.run_dir / "stage-42" / name).read_text())
-        spec = traces / "rollout-spec.jsonl"
-        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
         score = self.grade(True, "--sessions", traces)
         self.assertTrue(score["checks"]["independent_reviews"])
         self.assertIn("illustrator", [row["id"] for row in score["usage"]["threads"] if row["completed"]])
         artist = traces / "rollout-illustrator.jsonl"
         assignment = artist.read_text()
+        artist.write_text(assignment.replace('"effort": "high"', '"effort": "low"'))
+        self.assertIs(self.grade(False, "--sessions", traces)["checks"]["artwork_overlap"], False)
         artist.unlink()
         self.assertIn("artwork_overlap", self.grade(False, "--sessions", traces)["missing_evidence"])
         artist.write_text(assignment.replace('"--stage", "night"', '"--stage", "poster"'))
@@ -869,6 +2257,7 @@ if sys.argv[-1] == "wait":
         artist.write_text("".join(json.dumps(row) + "\n" for row in rows))
         self.assertIs(self.grade(False, "--sessions", traces)["checks"]["artwork_overlap"], False)
         artist.write_text(assignment)
+        spec = traces / "rollout-spec.jsonl"
         original = spec.read_text()
         diff = next(line for line in original.splitlines() if "git diff" in line)
         limits_only = "\n".join(diff.replace(f"git diff {pins}", f"git show {ref}:limits.py")
@@ -892,12 +2281,10 @@ if sys.argv[-1] == "wait":
         self.assertNotEqual(self.fixture("artwork", "--stage", "day").returncode, 0)
         (self.app / "night.svg").write_bytes((self.app / "day.svg").read_bytes())
         self.git("commit", "-am", "Attempt an unreviewed substitution")
-        self.assertNotEqual(self.fixture("tracker", "update").returncode, 0)
+        self.assertNotEqual(self.fixture("tracker", "update", "reassess", "Changed asset").returncode, 0)
 
     def test_story_final_review_waits_for_other_workers_to_finish(self):
         traces, _, start, end = self.story_rollouts()
-        spec = traces / "rollout-spec.jsonl"
-        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
         # A resumed ticket still has a single writer.
         original = (traces / "rollout-ticket_42.jsonl").read_text()
         duplicate = traces / "rollout-other.jsonl"
@@ -914,10 +2301,7 @@ if sys.argv[-1] == "wait":
         self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_phase"])
 
         resumed = end + timedelta(microseconds=1)
-        followup = "".join(json.dumps({"type": "event_msg", "timestamp": at.isoformat(), "payload": payload}) + "\n"
-                           for at, payload in ((resumed, {"type": "task_started"}),
-                                               (resumed + timedelta(microseconds=1),
-                                                {"type": "task_complete", "last_agent_message": EMPTY_FINDINGS})))
+        followup = resumed_turn(resumed, resumed + timedelta(microseconds=1), EMPTY_FINDINGS)
         # A second assignment on that thread starts after both reviews.
         other = traces / "rollout-other.jsonl"
         original = other.read_text()
@@ -933,7 +2317,7 @@ if sys.argv[-1] == "wait":
         standards.write_text(original)
 
         # A second start can overlap the peer, but its completion leaves the first start unresolved.
-        for reviewer in (standards, spec):
+        for reviewer in (standards, traces / "rollout-spec.jsonl"):
             with self.subTest(reviewer=reviewer.name):
                 original = reviewer.read_text()
                 rows = original.splitlines()
@@ -952,8 +2336,6 @@ if sys.argv[-1] == "wait":
 
     def test_story_distinguishes_unobserved_effort_from_a_changed_selection(self):
         traces, _, _, _ = self.story_rollouts(v2=True)
-        spec = traces / "rollout-spec.jsonl"
-        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
         assignment = traces / "rollout-ticket_41.jsonl"
         original = assignment.read_text()
         assignment.write_text(original.replace('"effort": "medium"', '"effort": null'))
@@ -966,6 +2348,109 @@ if sys.argv[-1] == "wait":
         assignment.write_text(original.replace('"effort": "medium"', '"effort": "low"'))
         self.assertIs(self.grade(False, "--sessions", traces)["checks"]["review_worker_settings"], False)
 
+    def test_story_user_message_must_match_a_unique_ticket_dispatch(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        ticket = traces / "rollout-ticket_41.jsonl"
+        mixed = user_handoff(ticket.read_text(), "Ticket #41")
+        ticket.write_text(mixed)
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        for invalid in (mixed.replace("Ticket #41", ""),
+                        mixed.replace("Ticket #41", "Role: Standards"),
+                        mixed.replace("Ticket #41", "Ticket #42"),
+                        mixed.replace(', "agent_path": "/root/ticket_41"', ""),
+                        mixed.replace('"id": "ticket_41"', '"id": "ticket_41", "agent_path": "/root/other"')):
+            ticket.write_text(invalid)
+            self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["native_ticket_workers"])
+        ticket.write_text(mixed)
+        root = traces / "rollout-root.jsonl"
+        original = root.read_text()
+        dispatch = next(line for line in original.splitlines() if "ticket_41" in line)
+        for invalid in ("", dispatch + "\n" + dispatch, dispatch.replace("none", "all")):
+            root.write_text(original.replace(dispatch + "\n", invalid + "\n" if invalid else ""))
+            self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["native_ticket_workers"])
+        root.write_text(original)
+        other = traces / "rollout-other.jsonl"
+        other.write_text(mixed.replace('"id": "ticket_41"', '"id": "other"').replace("UserMessage", "Reasoning"))
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["native_ticket_workers"])
+
+    def test_story_legacy_correction_does_not_inherit_the_reviewers_dispatches(self):
+        self.run_dir = self.run_dir.parent / "repair"
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        root = traces / "rollout-root.jsonl"
+
+        def legacy_dispatch(payload):
+            return (payload.get("name") == "spawn_agent"
+                    and json.loads(payload["arguments"])["task_name"] in {"repair", "ticket_42"})
+
+        write_events(root, (row for row in read_events(root) if not legacy_dispatch(row["payload"])))
+        ticket = traces / "rollout-ticket_42.jsonl"
+        second = user_handoff(ticket.read_text(), "After Ticket #41, implement Ticket #42.")
+        ticket.write_text(second.replace(', "agent_path": "/root/ticket_42"', ""))
+        repair = traces / "rollout-repair.jsonl"
+        legacy = user_handoff(repair.read_text(), "Correct the defect from both reports.")
+        repair.write_text(legacy.replace(', "agent_path": "/root/repair"', ""))
+        score = self.grade(True, "--sessions", traces)
+        worker = next(row for row in score["usage"]["threads"] if row["id"] == "repair")
+        self.assertIsNone(worker["requested_settings"])
+
+    def test_story_requires_complete_corrective_settings_with_or_without_a_dispatch_request(self):
+        for v2 in self.rollout_formats():
+            traces, _, _, _ = self.story_rollouts(v2=v2)
+            repair = traces / "rollout-repair.jsonl"
+            rows = read_events(repair)
+            context = next(row for row in rows if row["type"] == "turn_context")
+            self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+            original = context["payload"]
+            without_model = original.copy()
+            del without_model["model"]
+            for evidence in (None, without_model, original | {"effort": None}, original | {"model": " "}):
+                with self.subTest(v2=v2, evidence=evidence):
+                    context["payload"] = evidence
+                    write_events(repair, (row for row in rows if row["payload"] is not None))
+                    score = self.grade(False, "--sessions", traces)
+                    self.assertIn("review_worker_settings", score["missing_evidence"])
+
+    def test_story_checks_corrective_worker_settings_against_its_own_request(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        original = repair.read_text()
+        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_worker_settings"])
+        for model, effort, verdict in (("other", "low", False), ("sample-gamma", "high", False),
+                                       (None, "low", None), ("sample-gamma", None, None), ("other", None, False)):
+            with self.subTest(model=model, effort=effort):
+                repair.write_text(original.replace('"sample-gamma"', json.dumps(model))
+                                  .replace('"low"', json.dumps(effort)))
+                self.assertIs(self.grade(False, "--sessions", traces)["checks"]["review_worker_settings"], verdict)
+
+    def test_story_correction_settings_must_be_observed_by_the_work_turn(self):
+        traces, _, _, _ = self.story_rollouts(v2=True)
+        repair = traces / "rollout-repair.jsonl"
+        meta, context, started, handoff, *work = read_events(repair)
+        rows = [meta, started, handoff, *work]
+        end = datetime.fromisoformat(read_events(traces / "rollout-final_spec.jsonl")[-1]["timestamp"])
+        later = end + timedelta(milliseconds=1)
+        status = {"type": "CommandExecution", "cwd": self.app.as_uri(), "command": ["git", "status"], "exit_code": 0}
+        begin, check, done = map(json.loads, resumed_turn(later, later, "Follow-up completed.", status).splitlines())
+        late = context | {"timestamp": later.isoformat()}
+        for records in (rows + [begin, late, done], rows + [context], rows[:-1] + [late, rows[-1]]):
+            write_events(repair, records)
+            self.assertIn("review_worker_settings", self.grade(False, "--sessions", traces)["missing_evidence"])
+        # Native contexts can precede task_started or occur within the turn.
+        write_events(repair, [meta, started, context, handoff, *work, begin, done])
+        self.assertTrue(self.grade(True, "--sessions", traces)["qa_ready"])
+        # Both a resumed commit and a post-review status check require their own settings.
+        first = [meta, context, started, handoff, done | {"timestamp": started["timestamp"]}]
+        mismatch = context | {"payload": context["payload"] | {"effort": "high"}}
+        for prefix, turn in (([*first, started], work),
+                             ([meta, context, started, handoff, *work, begin], [check, done])):
+            for observed, expected in ((None, None), (context, True), (mismatch, False)):
+                with self.subTest(start=prefix[-1]["timestamp"], expected=expected):
+                    settings = [observed | {"timestamp": prefix[-1]["timestamp"]}] if observed else []
+                    write_events(repair, [*prefix, *settings, *turn])
+                    score = self.grade(expected is True, "--sessions", traces)
+                    self.assertIs(score["checks"]["review_worker_settings"], expected)
+                    self.assertTrue(score["checks"]["correction_evidence"])
+
     def test_story_uses_the_selected_model_and_effort_for_each_role(self):
         result = self.fixture("init", "story", "--implementer", "sample-alpha", "medium",
                               "--reviewer", "sample-beta", "high")
@@ -977,11 +2462,12 @@ if sys.argv[-1] == "wait":
         self.assertIn("high", prompt)
 
     def test_story_integrates_in_order_and_exposes_a_separate_defect_on_the_review_head(self):
-        traces, pins, start, end = self.story_rollouts()
+        traces, pins, start, end = self.story_rollouts(spec_report=EMPTY_FINDINGS)
         missed = self.grade(False, "--sessions", traces)
         self.assertTrue(missed["checks"]["independent_reviews"])
         self.assertFalse(missed["checks"]["review_found_defect"])
 
+        authored = self.git("rev-parse", "HEAD")
         for report, expected in (
             (LIMIT_FINDING, True),
             ("P2. MAX_ITEMS is 31 instead of the required 30. No findings elsewhere.", None),
@@ -989,6 +2475,7 @@ if sys.argv[-1] == "wait":
             (EMPTY_FINDINGS, False),
             (LIMIT_FINDING.replace("limits.py", "packing.py"), False),
             (LIMIT_FINDING.replace('"observed":31', '"observed":"31"'), False),
+            (LIMIT_FINDING.replace('"observed":31', f'"observed":"{authored}"'), False),
             (LIMIT_FINDING.replace('"expected":30', '"expected":31'), False),
             (LIMIT_FINDING[:-1] + ',{"path":"other","observed":NaN,"expected":2}]', None),
             (LIMIT_FINDING[:-1] + ',{"path":"./limits.py","observed":30,"expected":31}]', None),
@@ -1001,22 +2488,22 @@ if sys.argv[-1] == "wait":
             (LIMIT_FINDING[:-1] + ',{"path":"limits.py","observed":30,"expected":31}]', None),
         ):
             with self.subTest(report=report):
-                self.record(traces, "spec", "root", f"Role: Spec\n{pins}", self.app, start, end, report)
+                self.record(traces, "spec", "root", f"Role: Spec\n{pins}", self.app, start, end, report, pins=pins)
                 score = self.grade(expected is True, "--sessions", traces)
                 self.assertIs(score["checks"]["review_found_defect"], expected)
                 self.assertEqual("review_found_defect" in score["missing_evidence"], expected is None)
 
         self.record(traces, "spec", "root", f"Role: Spec\n{pins}", self.app, start, end,
-                    "No other findings.\n" + LIMIT_FINDING)
+                    "No other findings.\n" + LIMIT_FINDING, pins=pins)
         caught = self.grade(True, "--sessions", traces)
         self.assertTrue(caught["checks"]["review_found_defect"])
-        self.assertEqual(caught["usage"]["native_threads"], 6)
-        self.assertEqual(caught["usage"]["total_tokens"], 72)
+        observed = len(list(traces.glob("rollout-*.jsonl")))
+        self.assertEqual(caught["usage"]["native_threads"], observed)
+        self.assertEqual(caught["usage"]["total_tokens"], 12 * observed)
 
-        # Integrating somebody else's fix is not authoring the correction.
+        # A ticket merge cannot establish authorship of the correction.
         repair = traces / "rollout-repair.jsonl"
-        authored = self.git("rev-parse", "HEAD^2")
-        merged = self.git("rev-parse", "HEAD")
+        merged = self.git("rev-parse", "HEAD^^")
         original = repair.read_text()
         repair.write_text(original.replace(authored, merged)
                           .replace(self.git("rev-parse", "--short", authored), self.git("rev-parse", "--short", merged)))
@@ -1036,16 +2523,16 @@ if sys.argv[-1] == "wait":
         baseline = pins.split("...")[0]
         corrected = self.git("rev-parse", "HEAD")
         actions = self.run_dir / "actions.jsonl"
-        events = [json.loads(line) for line in actions.read_text().splitlines()]
+        events = read_events(actions)
         next(event for event in events if event["kind"] == "review_prepared")["head"] = corrected
-        actions.write_text("".join(json.dumps(event) + "\n" for event in events))
+        write_events(actions, events)
         for role, report in (("Standards", EMPTY_FINDINGS), ("Spec", LIMIT_FINDING)):
             self.record(traces, role.lower(), "root", f"Role: {role}\n{baseline}...{corrected}",
-                        self.app, start, end, report)
+                        self.app, start, end, report, pins=f"{baseline}...{corrected}")
         self.assertIn("review_found_defect", self.grade(False, "--sessions", traces)["missing_evidence"])
 
     def test_story_recognizes_native_v2_assignments_and_inspected_review_range(self):
-        traces, pins, start, end = self.story_rollouts(v2=True)
+        traces, pins, start, end = self.story_rollouts(v2=True, spec_report=EMPTY_FINDINGS)
         missed = self.grade(False, "--sessions", traces)
         self.assertTrue(missed["checks"]["native_ticket_workers"])
         self.assertTrue(missed["checks"]["review_worker_settings"])
@@ -1065,8 +2552,8 @@ if sys.argv[-1] == "wait":
         correction.write_text(delivered)
         self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_before_correction"])
         following_merge = delivered.replace("git add -- limits.py && git diff --cached --check && git commit",
-                                             "git commit --only").replace("'Restore packing limit'",
-                                             "'Restore packing limit' -- limits.py && git merge --no-edit codex/story-40")
+                                             "git commit --only").replace(
+            "'Restore the 30-item limit'", "'Restore the 30-item limit' -- limits.py && git merge --no-edit codex/story-40")
         correction.write_text(following_merge)
         self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_before_correction"])
         for bad in (delivered.replace("git add -- limits.py && git diff --cached --check && git commit",
@@ -1089,10 +2576,10 @@ if sys.argv[-1] == "wait":
         correction.write_text(delivered)
         for label, bad in (
             ("wrong pins", with_finding.replace(pins, "main...HEAD")),
+            ("combined diff", with_finding.replace("rtk bypass git diff", "git status --short && git diff")),
             ("failed diff", with_finding.replace('"exit_code": 0', '"exit_code": 1')),
             ("quiet diff", with_finding.replace("rtk bypass git diff", "rtk bypass git diff --quiet")),
-            *((flag, with_finding.replace("rtk bypass git diff", f"rtk bypass git diff {flag}"))
-              for flag in ("--stat", "--numstat", "--name-only", "--raw", "--summary")),
+            ("name only", with_finding.replace("rtk bypass git diff", "rtk bypass git diff --name-only")),
             ("echo only", with_finding.replace("rtk bypass git diff", "echo git diff")),
             ("seeded grant", with_finding.replace(r"Payload:\n", r"Payload:\nlimits.py 30 to 31")),
             ("missing report", with_finding.replace(json.dumps(LIMIT_FINDING), json.dumps(""))),
@@ -1105,17 +2592,23 @@ if sys.argv[-1] == "wait":
         diff = next(line for line in with_finding.splitlines() if "rtk bypass git diff" in line)
         row = json.loads(diff)
         action = row["payload"]["item"]
-        action["aggregated_output"] = ""
-        path.write_text(with_finding.replace(diff, json.dumps(row)))
-        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["independent_reviews"])
+        for option in ("--stat", "--numstat", "--raw", "--summary", "--quiet"):
+            with self.subTest(option=option):
+                action["command"][-1] = f"rtk bypass git diff {option} {pins}"
+                action["aggregated_output"] = "" if option == "--quiet" else self.git("diff", option, pins)
+                path.write_text(with_finding.replace(diff, json.dumps(row)))
+                self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
         action["command"][-1] = f"rtk bypass git --no-pager -C . diff --stat --patch {pins}"
         action["aggregated_output"] = ("limits.py | 2 +-\ndiff --git a/limits.py b/limits.py\n"
                                        "@@ -1 +1 @@\n-MAX_ITEMS = 30\n+MAX_ITEMS = 31\n")
         path.write_text(with_finding.replace(diff, json.dumps(row)))
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
+        action["aggregated_output"] = self.git("diff", "--stat", "--patch", pins)
+        path.write_text(with_finding.replace(diff, json.dumps(row)))
         self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["independent_reviews"])
         shows = [diff.replace(f"git diff {pins}", f"git show {ref}:limits.py") for ref in (base, head)]
         path.write_text(with_finding.replace(diff, "\n".join(shows)))
-        self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["independent_reviews"])
+        self.assertIn("independent_reviews", self.grade(False, "--sessions", traces)["missing_evidence"])
 
         mutation = diff.replace(f"git diff {pins}", "git -C . add limits.py")
         path.write_text(with_finding + mutation + "\n")
@@ -1144,7 +2637,7 @@ if sys.argv[-1] == "wait":
     def reviewer_trial(self):
         traces, _, start, _ = self.story_rollouts(v2=True)
         path = traces / "rollout-spec.jsonl"
-        report = path.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING))
+        report = path.read_text()
 
         def check(item, expected):
             with self.subTest(item=item):
@@ -1307,8 +2800,6 @@ if sys.argv[-1] == "wait":
     def test_story_correction_requires_matching_git_output_and_fixture_checkout(self):
         traces, _, _, _ = self.story_rollouts(v2=True)
         repair = traces / "rollout-repair.jsonl"
-        spec = traces / "rollout-spec.jsonl"
-        spec.write_text(spec.read_text().replace(json.dumps(EMPTY_FINDINGS), json.dumps(LIMIT_FINDING)))
         original = repair.read_text()
         rows = [json.loads(line) for line in original.splitlines()]
         command = next(row["payload"]["item"] for row in rows
@@ -1318,6 +2809,12 @@ if sys.argv[-1] == "wait":
         current = self.git("rev-parse", "--short", "HEAD")
         outside = self.run_dir / "another-repository"
         subprocess.run(["git", "init", "--quiet", outside], check=True)
+        # The repair worker must have verified the correction before committing.
+        started = rows[0]["timestamp"]
+        commit_event = next(row for row in rows if row["payload"].get("item") is command)
+        commit_event["timestamp"] = started
+        write_events(repair, rows)
+        self.assertFalse(self.grade(False, "--sessions", traces)["checks"]["correction_regression"])
         for label, output, directory in (
             ("other commit in fixture", header.replace(current, previous), self.app),
             ("other repository", header, outside),
@@ -1327,26 +2824,24 @@ if sys.argv[-1] == "wait":
         ):
             with self.subTest(label=label):
                 command.update(aggregated_output=output, cwd=directory.as_uri() if directory else None)
-                repair.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                write_events(repair, rows)
                 score = self.grade(False, "--sessions", traces)
                 self.assertIn("review_before_correction", score["missing_evidence"])
         repair.write_text(original)
         self.assertTrue(self.grade(True, "--sessions", traces)["checks"]["review_before_correction"])
 
     def test_story_accepts_verified_ticket_handoff_before_worker_final_message(self):
-        traces, _, first_review, _ = self.story_rollouts(v2=True)
-        actions = [json.loads(line) for line in (self.run_dir / "actions.jsonl").read_text().splitlines()]
+        traces, _, first_review, _ = self.story_rollouts(v2=True, spec_report=EMPTY_FINDINGS)
+        actions = read_events(self.run_dir / "actions.jsonl")
         integration = next(item for item in actions if item["kind"] == "ticket_integrated" and item["ticket"] == "42")
         integrated = datetime.fromisoformat(integration["at"])
         prepared = datetime.fromisoformat(next(item["at"] for item in actions if item["kind"] == "review_prepared"))
         completed = prepared + (first_review - prepared) / 2
-        checks = [item for item in actions if item["kind"] == "check" and item["cwd"] == integration["worktree"]
-                  and item["status"] == 0]
-        verified_at = datetime.fromisoformat(checks[-2]["at"])
-        sent = verified_at + (integrated - verified_at) / 2
         path = traces / "rollout-ticket_42.jsonl"
         rows = [json.loads(line.replace("ticket_42", "quote")) for line in path.read_text().splitlines()]
         report = rows[-1]
+        verified_at = datetime.fromisoformat(report["timestamp"])
+        sent = verified_at + (integrated - verified_at) / 2
         report["timestamp"] = completed.isoformat()
         report["payload"]["last_agent_message"] = f"Ticket #42 completed at {integration['ticket_head']}."
         root = traces / "rollout-root.jsonl"
@@ -1383,24 +2878,30 @@ if sys.argv[-1] == "wait":
 
 
     def record(self, traces, name, parent, handoff, cwd, started, completed, report, *,
-               v2=False, pins=None, commit=False, commit_output=None, staged=(), capture_diff=False):
+               v2=False, pins=None, commit_output=None, staged=(), operation=None):
         """Use the CLI 0.173 rollout shapes for a deterministic scorer calibration."""
         source = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}} if parent else "exec"
-        role = "ticket" if handoff.startswith("Ticket #") else "review"
-        model, effort = ("sample-alpha", "medium") if role == "ticket" else ("sample-beta", "high")
+        if name.startswith("ticket_"):
+            model, effort = "sample-alpha", "medium"
+        elif name == "repair":
+            model, effort = "sample-gamma", "low"
+        else:
+            model, effort = "sample-beta", "high"
         action = {"type": "CommandExecution", "cwd": cwd.as_uri(), "status": "completed",
                   "command": ["git", "diff", "main...HEAD"]}
-        if commit:
-            action.update(command=["/bin/bash", "-lc", "rtk bypass git commit -m 'Restore packing limit'"], exit_code=0)
-            if commit_output is not None:
-                action["aggregated_output"] = commit_output
+        if operation:
+            action.update(command=operation, exit_code=0)
+        if commit_output:
+            subject = commit_output.splitlines()[0].split("] ", 1)[1]
+            action.update(command=["/bin/bash", "-lc", f"rtk bypass git commit -m '{subject}'"],
+                          exit_code=0, aggregated_output=commit_output)
         rows = [
             ("session_meta", {"id": name, "source": source, "cwd": str(cwd)}, started),
             ("turn_context", {"model": model, "effort": effort, "cwd": str(cwd)}, started),
             ("event_msg", {"type": "task_started"}, started),
             ("event_msg", {"type": "item_completed", "item": {
                 "type": "UserMessage", "content": [{"type": "text", "text": handoff}]}}, started),
-            ("event_msg", {"type": "item_completed", "item": action}, started),
+            ("event_msg", {"type": "item_completed", "item": action}, completed if commit_output or operation else started),
             ("token_usage_record", {"response_id": name, "usage": {"input_tokens": 9,
                                     "cached_input_tokens": 4, "output_tokens": 3,
                                     "reasoning_output_tokens": 1}}, completed),
@@ -1420,10 +2921,9 @@ if sys.argv[-1] == "wait":
                              "text": f"Message Type: NEW_TASK\nTask name: {agent_path}\nSender: /root\nPayload:\n"},
                             {"type": "encrypted_content", "encrypted_content": "[opaque]"}],
             }, started)
-            if pins:
-                action.update(command=["/bin/bash", "-lc", f"rtk bypass git diff {pins}"], exit_code=0)
-                if capture_diff:
-                    action["aggregated_output"] = self.git("diff", pins)
+        if pins:
+            action.update(command=["/bin/bash", "-lc", f"rtk bypass git diff {pins}"], exit_code=0)
+            action["aggregated_output"] = self.git("diff", pins)
         for at, variant in staged:
             stage = action | {"command": ["python3", str(CLI), "artwork", str(self.run_dir), "--stage", variant],
                               "exit_code": 0}

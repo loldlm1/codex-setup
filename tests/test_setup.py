@@ -12,8 +12,11 @@ import tomllib
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
-RELEASE = "2.1.0"
-CODEX = Path(shutil.which("codex")).resolve()
+RELEASE = "3.0.0"
+MATT_COMMIT = "a4351dd7ce7ab86cc94a183efb05abaccbae2470"
+codex_command = shutil.which("codex")
+assert codex_command, "Setup tests require the standalone Codex CLI on PATH"
+CODEX = Path(codex_command).resolve()
 
 
 class Setup(unittest.TestCase):
@@ -121,10 +124,13 @@ class Setup(unittest.TestCase):
                        "Set sandbox_mode = workspace-write", "Set approval_policy = on-request",
                        "Matt", "RTK"):
             self.assertIn(change, preview.stdout)
+        self.assertNotIn(f"Create {self.home / 'workflow/chat-project.md'}", preview.stdout)
         self.assertFalse(self.home.exists())
         self.assertEqual(list(self.user.iterdir()), [])
         self.update()
         self.assertTrue((self.home / "AGENTS.md").is_file())
+        self.assertFalse((self.home / "workflow/chat-project.md").exists())
+        self.assertFalse((self.home / "chat-project").exists())
         self.assertFalse((self.home / ".env").exists())
         config = tomllib.loads((self.home / "config.toml").read_text())
         self.assertEqual(config["sandbox_mode"], "workspace-write")
@@ -1088,7 +1094,7 @@ sys.exit(1 if "fail" in sys.argv else 0)
         self.update("--enable", "chrome-devtools")
         server = tomllib.loads(config.read_text())["mcp_servers"]["chrome_devtools"]
         self.assertEqual(server, {
-            "command": "npx", "args": ["-y", "chrome-devtools-mcp@1.16.0", "--headless",
+            "command": "npx", "args": ["-y", "chrome-devtools-mcp@1.17.0", "--headless",
                                        "--isolated", "--no-usage-statistics", "--no-performance-crux"],
             "env": {"CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY": "1"},
         })
@@ -1112,7 +1118,7 @@ sys.exit(1 if "fail" in sys.argv else 0)
         self.assertEqual(server(), original)
         self.update("--enable", "chrome-devtools")
         self.assertEqual(server(), original | {
-            "args": ["-y", "chrome-devtools-mcp@1.16.0", "--headless", "--isolated",
+            "args": ["-y", "chrome-devtools-mcp@1.17.0", "--headless", "--isolated",
                      "--no-usage-statistics", "--no-performance-crux"],
             "env": {"CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY": "1"},
         })
@@ -1122,6 +1128,46 @@ sys.exit(1 if "fail" in sys.argv else 0)
             settings.write('\n[mcp_servers.chrome_devtools.env]\nPRIVATE_BROWSER_MODE = "custom"\n')
         self.update("--enable", "chrome-devtools")
         self.assertEqual(server(), original | {"env": {"PRIVATE_BROWSER_MODE": "custom"}})
+
+    def test_chrome_devtools_upgrades_a_managed_registration_and_can_restore_it(self):
+        self.home.mkdir()
+        config = self.home / "config.toml"
+        original = ('[mcp_servers.chrome_devtools]\ncommand = "npx"\n'
+                    'args = ["-y", "chrome-devtools-mcp@1.16.0", "--headless", "--isolated", '
+                    '"--no-usage-statistics", "--no-performance-crux"]\n'
+                    'enabled = false\nstartup_timeout_sec = 37\n'
+                    '[mcp_servers.chrome_devtools.env]\n'
+                    'CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY = "1"\n')
+        config.write_text(original)
+
+        def server(toml):
+            return tomllib.loads(toml)["mcp_servers"]["chrome_devtools"]
+
+        self.update()
+        self.assertEqual(server(config.read_text()), server(original))
+        preview = self.update("--dry-run", "--enable", "chrome-devtools")
+        self.assertIn("mcp_servers.chrome_devtools.args", preview.stdout)
+        self.assertEqual(server(config.read_text()), server(original))
+        self.update("--enable", "chrome-devtools")
+        self.assertEqual(server(config.read_text()),
+                         server(original.replace("chrome-devtools-mcp@1.16.0", "chrome-devtools-mcp@1.17.0")))
+        self.update("--rollback")
+        self.assertEqual(server(config.read_text()), server(original))
+
+        customizations = {
+            "launcher": original.replace('command = "npx"', 'command = "/opt/shims/npx"'),
+            "flags": original.replace('"--headless", ', ''),
+            "environment": original + 'CUSTOM_BROWSER = "1"\n',
+        }
+        for choice, customized in customizations.items():
+            with self.subTest(choice=choice):
+                home = self.root / choice
+                home.mkdir()
+                self.env["CODEX_HOME"] = str(home)
+                config = home / "config.toml"
+                config.write_text(customized)
+                self.update("--enable", "chrome-devtools")
+                self.assertEqual(server(config.read_text()), server(customized))
 
     def test_unavailable_home_link_target_keeps_client_permissions(self):
         self.home.symlink_to(self.root / "unavailable-home", target_is_directory=True)
@@ -1647,18 +1693,23 @@ sys.exit(1 if "fail" in sys.argv else 0)
 
     def test_separate_update_retires_only_unmodified_installed_guidance(self):
         self.editable_source()
+        clean, deleted, edited = ("workflow/chat-project.md", "workflow/IDENTITY.md", "workflow/readiness.md")
+        git = ("git", "-C", self.source)
+        commit = (*git, "-c", "user.name=Installer fixture", "-c",
+                  "user.email=fixture@example.invalid", "commit", "-qm")
+        retired_contents = "Legacy Chat Project profile.\n"
+        (self.source / clean).write_text(retired_contents)
+        self.run_command(*git, "add", "-f", "--", clean)
+        self.run_command(*commit, "Add legacy profile")
         self.update()
-        clean, deleted, edited = ("workflow/IDENTITY.md", "workflow/chat-project.md", "workflow/readiness.md")
         private = self.home / "workflow/local-note.md"
         private.write_text("Keep local policy.\n")
         receipt = self.home / ".codex-setup/last-success.json"
         previous = receipt.read_bytes()
         (self.home / deleted).unlink()
         (self.home / edited).write_text("Local amendments.\n")
-        git = ("git", "-C", self.source)
         self.run_command(*git, "rm", "-q", "--", clean, deleted, edited)
-        self.run_command(*git, "-c", "user.name=Installer fixture", "-c",
-                         "user.email=fixture@example.invalid", "commit", "-qm", "Retire old guides")
+        self.run_command(*commit, "Retire old guides")
         before = self.home_snapshot()
         conflict = self.update(check=False)
         self.assertNotEqual(conflict.returncode, 0)
@@ -1674,6 +1725,9 @@ sys.exit(1 if "fail" in sys.argv else 0)
         self.assertNotEqual(self.update(check=False).returncode, 0)
         self.assertTrue((self.home / edited).is_symlink())
         (self.home / edited).unlink()
+        before = self.home_snapshot()
+        self.assertIn(f"Remove {self.home / clean}", self.update("--dry-run").stdout)
+        self.assertEqual(self.home_snapshot(), before)
         for attempt in ("recovery", "retry"):
             with self.subTest(attempt=attempt):
                 self.update()
@@ -1683,6 +1737,10 @@ sys.exit(1 if "fail" in sys.argv else 0)
                     self.assertFalse((self.home / ".codex-setup/baseline" / path).exists())
                 self.assertEqual(saved.read_text(), "Local amendments.\n")
                 self.assertEqual(private.read_text(), "Keep local policy.\n")
+        self.update("--rollback")
+        self.assertEqual((self.home / clean).read_text(), retired_contents)
+        self.assertFalse((self.home / deleted).exists())
+        self.assertEqual(saved.read_text(), "Local amendments.\n")
 
     def test_local_deletion_survives_updates_and_reports_upstream_conflict(self):
         self.editable_source()
@@ -2275,6 +2333,22 @@ sys.exit(1 if "fail" in sys.argv else 0)
         self.update()
         self.assertIn("Latest setup attempt: completed", self.status())
 
+    def test_rtk_download_stops_if_another_launcher_takes_precedence(self):
+        launcher = self.root / "fixture-tools/rtk"
+        self.env["PATH"] = str(launcher.parent) + os.pathsep + self.env["PATH"]
+        stopped = self.update_with_audit(f"""
+            def audit(event, args):
+                if event == "urllib.Request" and "rtk-oss-" in args[0]:
+                    launcher = Path({str(launcher)!r})
+                    launcher.write_text("#!/bin/sh\\nexit 88\\n")
+                    launcher.chmod(0o755)
+        """)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("RTK", stopped.stderr)
+        self.assertEqual(launcher.read_text(), "#!/bin/sh\nexit 88\n")
+        self.assertFalse((self.user / ".local/bin/rtk").exists())
+        self.assertFalse((self.home / "hooks.json").exists())
+
     def test_native_rtk_replaces_old_command_once_and_preserves_other_hooks(self):
         import json
         self.home.mkdir()
@@ -2366,33 +2440,91 @@ sys.exit(1 if "fail" in sys.argv else 0)
             self.assertIn("mattpocock-skills:code-review is disabled", result.stderr)
             self.assertEqual(config.read_text(), disabled)
 
-    def test_upgrade_refreshes_matt_marketplace_and_review_skill_with_same_version(self):
-        import json
+    def install_matt(self, revision):
         self.home.mkdir()
         self.run_command(CODEX, "plugin", "marketplace", "add", "https://github.com/mattpocock/skills.git",
-                         "--ref", "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d")
+                         "--ref", revision)
         added = self.run_command(CODEX, "plugin", "add", "mattpocock-skills@mattpocock", "--json")
+        markets = json.loads(self.run_command(CODEX, "plugin", "marketplace", "list", "--json").stdout)
+        checkout = next(m["root"] for m in markets["marketplaces"] if m["name"] == "mattpocock")
+        return Path(checkout), Path(json.loads(added.stdout)["installedPath"])
+
+    def test_upgrade_refreshes_matt_marketplace_and_review_skill_with_same_version(self):
+        old = "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d"
+        checkout, plugin = self.install_matt(old)
         skill = "skills/engineering/code-review/SKILL.md"
-        installed = Path(json.loads(added.stdout)["installedPath"]) / skill
+        installed = plugin / skill
         previous = installed.read_text()
 
         self.update()
 
-        markets = json.loads(self.run_command(CODEX, "plugin", "marketplace", "list", "--json").stdout)
-        checkout = next(m["root"] for m in markets["marketplaces"] if m["name"] == "mattpocock")
         self.assertTrue(installed.read_text() != previous, "stale code-review skill after upgrade")
         self.assertEqual(installed.read_text(), self.run_command("git", "-C", checkout, "show", f"HEAD:{skill}").stdout)
 
         reviewed = installed.read_text()
-        installed.write_text("Newer local work\n")
+        source = checkout / skill
+        def refuses_edit(path):
+            before = path.read_bytes()
+            refused = self.update(check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("Matt marketplace", refused.stderr)
+            self.assertEqual(path.read_bytes(), before)
+
+        self.run_command("git", "-C", checkout, "config", "core.autocrlf", "input")
+        script = checkout / "scripts/list-skills.sh"
+        original = script.read_bytes()
+        script.write_bytes(original.replace(b"\n", b"\r\n"))
+        with self.subTest(edit="CRLF"):
+            refuses_edit(script)
+        script.write_bytes(original)
+        self.run_command("git", "-C", checkout, "config", "core.filemode", "false")
+        mode = script.stat().st_mode
+        script.chmod(0o644)
+        with self.subTest(edit="missing execute bit"):
+            refuses_edit(script)
+            self.assertFalse(os.access(script, os.X_OK))
+        script.chmod(mode)
+
+        for flag in (None, "assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                if flag:
+                    self.run_command("git", "-C", checkout, "update-index", f"--{flag}", skill)
+                source.write_text("Local marketplace edit\n")
+                refuses_edit(source)
+                source.write_text(reviewed)
+                if flag:
+                    self.run_command("git", "-C", checkout, "update-index", f"--no-{flag}", skill)
+
+        # The files can match HEAD while the real index still holds local work.
+        source.write_text("Staged marketplace edit\n")
+        self.run_command("git", "-C", checkout, "add", skill)
+        source.write_text(reviewed)
+        refuses_edit(source)
+        self.assertEqual(self.run_command("git", "-C", checkout, "show", f":{skill}").stdout,
+                         "Staged marketplace edit\n")
+        self.run_command("git", "-C", checkout, "restore", "--staged", skill)
+
+        self.run_command("git", "-C", checkout, "config", "status.showUntrackedFiles", "no")
+        local = checkout / "skills/local/SKILL.md"
+        local.parent.mkdir()
+        local.write_text("Local skill\n")
+        refuses_edit(local)
+        exclude = checkout / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("skills/local/\n")
+        refuses_edit(local)
+        local.unlink()
+
+        # A filtered cache edit must also stop rollback.
+        changed = reviewed.replace("\n", "\r\n").encode()
+        installed.write_bytes(changed)
         refused = self.update("--rollback", check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("Matt", refused.stderr)
-        self.assertEqual(installed.read_text(), "Newer local work\n")
+        self.assertEqual(installed.read_bytes(), changed)
         installed.write_text(reviewed)
         self.update("--rollback")
-        self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(),
-                         "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d")
+        self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(), old)
         self.assertEqual(installed.read_text(), previous)
 
         stopped = self.update_with_audit("""
@@ -2412,16 +2544,101 @@ sys.exit(1 if "fail" in sys.argv else 0)
         self.update("--rollback")
         self.assertEqual(installed.read_text(), previous)
 
+    def test_matt_upgrade_requires_tdd_before_behavior_and_preserves_story_method(self):
+        old = "688f28b1fffc493a91d0d92f4a41ec1a8a853194"
+        checkout, installed = self.install_matt(old)
+        skills = installed / "skills/engineering"
+        implement = skills / "implement/SKILL.md"
+        previous = implement.read_bytes()
+        unchanged = [skills / name / "SKILL.md" for name in ("implement-spec", "code-review", "tdd")]
+        expected = [path.read_bytes() for path in unchanged]
+
+        self.update()
+        self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(), MATT_COMMIT)
+        self.assertIn('Before you change behaviour, call the Skill tool with "tdd".', implement.read_text())
+        self.assertEqual(implement.read_bytes(), (checkout / implement.relative_to(installed)).read_bytes())
+        self.assertEqual([path.read_bytes() for path in unchanged], expected)
+        self.update("--rollback")
+        self.assertEqual(implement.read_bytes(), previous)
+        self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(), old)
+
+    def test_matt_upgrade_refreshes_domain_guidance_and_preserves_review(self):
+        old = "6634aff3416b6cd9cc6ac825ab68349096ff35eb"
+        new = MATT_COMMIT
+        checkout, installed = self.install_matt(old)
+        domain = installed / "skills/engineering/domain-modeling/SKILL.md"
+        review = installed / "skills/engineering/code-review/SKILL.md"
+        previous = domain.read_bytes()
+        standard = review.read_bytes()
+
+        self.update()
+        self.assertIn("### Qualify generic nouns", domain.read_text())
+        self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(), new)
+        self.assertEqual(review.read_bytes(), standard)
+
+        self.update("--rollback")
+        self.assertEqual(domain.read_bytes(), previous)
+        self.assertEqual(review.read_bytes(), standard)
+
+    def test_rollback_recovers_interrupted_matt_upgrade_and_rollback_between_pins(self):
+        old = "793bb190af8077b579b3d0e1b6dcfc5f41c21f6f"
+        new = MATT_COMMIT
+        checkout, installed = self.install_matt(old)
+        review = installed / "skills/engineering/code-review/SKILL.md"
+        previous = review.read_bytes()
+        for args, revision in (((), new), (("--rollback",), old)):
+            with self.subTest(operation=args):
+                if args:
+                    self.update()
+                before = review.read_bytes()
+                # Model an interrupted native upgrade after checkout but before the cache refresh.
+                stopped = self.update_with_audit(f"""
+                    import subprocess
+                    def audit(event, args):
+                        if event == "subprocess.Popen" and args[1][1:4] == ["plugin", "marketplace", "upgrade"]:
+                            subprocess.run(["git", "-C", {str(checkout)!r}, "checkout", "--detach", {revision!r}],
+                                           check=True)
+                            os._exit(77)
+                """, *args)
+                self.assertEqual(stopped.returncode, 77, stopped.stderr)
+                self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(), revision)
+                self.assertEqual(review.read_bytes(), before)
+                local = installed / "local.md"
+                local.write_text("New local work\n")
+                refused = self.update("--rollback", check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("Matt", refused.stderr)
+                self.assertEqual(local.read_text(), "New local work\n")
+                local.unlink()
+                guide = installed / ("AGENTS.md" if args else "CLAUDE.md")
+                contents = guide.read_bytes()
+                guide.unlink()
+                refused = self.update("--rollback", check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("Matt", refused.stderr)
+                self.assertFalse(guide.exists())
+                guide.write_bytes(contents)
+                self.update("--rollback")
+                self.assertEqual(self.run_command("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip(), old)
+                self.assertEqual(review.read_bytes(), previous)
+
     def test_retry_refreshes_same_version_installed_plugin_at_pinned_checkout(self):
         self.update()
         import json
         added = self.run_command(CODEX, "plugin", "add", "mattpocock-skills@mattpocock", "--json")
-        installed = Path(json.loads(added.stdout)["installedPath"]) / "skills/engineering/tdd/SKILL.md"
+        plugin = Path(json.loads(added.stdout)["installedPath"])
+        installed = plugin / "skills/engineering/tdd/SKILL.md"
         reviewed = installed.read_bytes()
         installed.write_bytes(reviewed + b"\nContents from an earlier same-version pin.\n")
         # Previous run reached the pinned marketplace checkout and stopped before plugin add.
         self.update()
         self.assertTrue(installed.read_bytes() == reviewed, "installed skill still contains the stale revision")
+
+        guide = plugin / "AGENTS.md"
+        expected = guide.read_bytes()
+        guide.unlink()
+        self.update()
+        self.assertEqual(guide.read_bytes(), expected)
 
     def test_context7_migration_preserves_private_saved_and_environment_auth(self):
         import tomllib

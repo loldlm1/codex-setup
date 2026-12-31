@@ -13,15 +13,15 @@ import tarfile
 import tempfile
 import urllib.request
 
-from .pins import RTK_ASSETS, RTK_PREVIOUS_VERSION, RTK_REPOSITORY, RTK_VERSION
+from .pins import RTK_ASSETS, RTK_PREVIOUS_VERSIONS, RTK_REPOSITORY, RTK_VERSION
 
 
 def binary_version(contents):
     asset = RTK_ASSETS.get((platform.system(), platform.machine()))
     if asset:
-        _, _, current, previous = asset
+        _, _, versions = asset
         digest = hashlib.sha256(contents).hexdigest()
-        return {current: RTK_VERSION, previous: RTK_PREVIOUS_VERSION}.get(digest)
+        return versions.get(digest)
     return None
 
 
@@ -69,7 +69,7 @@ def binary_plan(home):
     if version == RTK_VERSION:
         return binary, before, version
     if binary == default_binary():
-        if version == RTK_PREVIOUS_VERSION:
+        if version in RTK_PREVIOUS_VERSIONS:
             return binary, before, version
         if before == legacy_alias_contents(home, "rtk"):
             return binary, before, "legacy"
@@ -81,11 +81,17 @@ def backup_path(home, version):
             home / ".codex-setup/previous-rtk" / f"v{version}" / "rtk")
 
 
-def install_binary(home, publish):
-    binary, before, version = binary_plan(home)
+def check_binary(home, snapshot):
+    if binary_plan(home) != snapshot:
+        raise ValueError("RTK changed during setup. Review and retry.")
+
+
+def install_binary(home, update, snapshot):
+    binary, before, version = snapshot
+    check_binary(home, snapshot)
     if version == RTK_VERSION:
         return binary
-    target, checksum, _, _ = RTK_ASSETS[platform.system(), platform.machine()]
+    target, checksum, _ = RTK_ASSETS[platform.system(), platform.machine()]
     name = f"rtk-oss-{target}.tar.gz"
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "codex-setup" / f"v{RTK_VERSION}" / name
     if cache.is_symlink() or cache.parent.resolve() != cache.parent or (cache.exists() and not cache.is_file()):
@@ -97,7 +103,7 @@ def install_binary(home, publish):
             archive = response.read()
     if hashlib.sha256(archive).hexdigest() != checksum:
         raise ValueError(f"RTK checksum mismatch: inspect {cache} or the release download")
-    publish(cache, archive)
+    update.write(cache, archive)
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as package:
         members = [member for member in package if member.isfile() and Path(member.name).name == "rtk"]
         if len(members) != 1:
@@ -107,10 +113,9 @@ def install_binary(home, publish):
     if binary_version(contents) != RTK_VERSION:
         raise ValueError(f"RTK executable checksum mismatch: inspect {name}")
     if version:
-        backup = backup_path(home, version)
-        # A retry may find this operation's identical backup. Keep conflicting prior copies.
-        publish(backup, before, expected=None)
-    publish(binary, contents, 0o755, expected=before)
+        update.verified_binary_recovery()
+    check_binary(home, snapshot)
+    update.write(binary, contents, 0o755, expected=before)
     return binary
 
 
@@ -169,8 +174,8 @@ def plan_hooks(home, binary):
     return snapshot, original, undo
 
 
-def configure(home, update):
-    binary = install_binary(home, update.write)
+def configure(home, update, binary_snapshot):
+    binary = install_binary(home, update, binary_snapshot)
     path = home / "hooks.json"
     # Generate the canonical group in isolation. Native trust and unrelated handlers stay in place.
     with tempfile.TemporaryDirectory() as temp:

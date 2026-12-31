@@ -77,7 +77,9 @@ def registered_chrome(home):
         config = tomllib.loads((home / "config.toml").read_text())
         server = config.get("mcp_servers", {}).get("chrome_devtools", {})
         args = server.get("args", [])
-        if server.get("command") == "npx" and len(args) >= 2 and args[0] == "-y":
+        command = server.get("command", "")
+        npx = command == "npx" or (os.path.isabs(command) and os.path.basename(command) == "npx")
+        if npx and len(args) >= 2 and args[0] == "-y":
             package, _, version = args[1].partition("@")
             if package == "chrome-devtools-mcp":
                 return verified_label(version, VERSION)

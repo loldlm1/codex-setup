@@ -1,92 +1,52 @@
 # Execute approved scope through one PR
 
-This is the installed contract for an explicit `mattpocock-skills:implement-spec` invocation. It supplements that native coordinator without copying or editing upstream skills. User instructions and project restrictions take precedence. Follow the approved spec/tickets; do not restart a planning interview.
+Explicit `mattpocock-skills:implement-spec` selects Story execution through QA readiness. Follow the pinned Matt skills for the engineering method and consult their accompanying documentation for context. Projects define behavior, standards and acceptance. This contract governs Codex execution, grants, verification evidence and handoff.
 
 ## Start and record the selected work
 
-Read the selected spec, tickets, dependency relationships, and relevant comments. Reuse approved interfaces, testing seams, acceptance criteria, glossary terms, architecture decisions, and project tracker/domain/validation conventions. Identify missing material choices once; do not silently invoke Matt's user-only setup or planning stages. Keep small work proportional.
+Read the approved scope, tickets, dependencies and relevant comments. Reuse project instructions, tracker conventions, glossary, architectural decisions, test seams and acceptance criteria. Resolve missing material choices once. Preserve unrelated work. From the agreed base create or verify one integration branch. Record the initial base commit as the immutable review baseline before committing authorized planning documents or branching workers. On [resume](recover.md) retain that baseline.
 
-Inspect the working tree and preserve unrelated changes. Verify or create one integration branch for the selected scope from the agreed base. Capture the initial base commit once as the immutable review baseline. Commit authorized planning documents on that branch before branching workers. On an existing run, reconcile actual Git and PR state and retain the original baseline rather than replacing it with current HEAD.
+Record Setup and Matt revisions in one concise [handoff](templates/execution-record.md) on the existing ticket or PR. Link evidence in place. Keep private inputs, full logs and credentials out of Git and public comments. Add separate artifacts only when requested, required by the selected method or project, or needed for diagnosis.
 
-Use the existing spec, tickets, PR and Git history for continuity. Add the immutable review baseline to the existing ticket or PR if it is missing. Link scope and approvals where needed. Put assignments, grants, check results and resource ownership in their existing handoffs or tracker discussions. When work pauses, root leaves the current revision, blocker and its resolver, and one next action in the existing ticket or PR. [Example handoff](templates/execution-record.md)
-
-Default to zero new run reports or evidence files at any project size. Retain a separate artifact only for a project requirement or a concrete diagnostic need, and link it from the handoff or existing tracker. Keep private inputs, full logs and credentials out of public comments and Git.
+Treat the automatic compaction threshold as a ceiling. At ticket or phase boundaries, reduce context earlier by retaining decisions and evidence links. No forced restart is needed. Group independent checks and request focused output first. Inspect full evidence when risk, conflicts, failures or required verification call for it. Keep the full change and source evidence accessible for [review](#review-and-one-pr).
 
 ## Ownership and authorization
 
-The root coordinator follows Matt `implement-spec` for selected scope, dependencies, worktree workers, and the final combined Standards/Spec review. Root owns assignments, delegate grants, integration and issue/PR progress. Workers return the affected behavior, check and outcome in the handoff. Root performs integration itself, explicitly replacing the native skill's automatic merger delegation; do not create a separate merger agent. Native named agents describe responsibilities, not additional available Codex agent types or capacity.
+Explicit spec execution authorizes routine task commits, local integration merges, task branch pushes, issue progress and draft PR creation or updates in the selected repository within project restrictions. Pass the applicable grant source to workers. Preserve [global authorization limits](../AGENTS.md#authority-and-continuity).
 
-Explicit spec execution authorizes routine task commits, local integration merges, task branch pushes, issue progress updates, and draft PR creation/updates in the selected repository, subject to project restrictions. Pass that authorization source to workers and preserve it across resumed work. Final target-branch merge, release, and deployment require separate authorization. Extra checkpoint commits remain opt-in.
+Root controls grants, capacity, evidence verification and shared progress. For Stories, delegate hands-on work, including debugging and running project checks, to fresh workers. Return failures to the assigned owner. Root alone updates the tracker and PR.
+
+If a binding rule, permission or capability prevents the method, hold the affected step. Record the conflict, resolver and required recheck. Continue independent work. Never substitute root or patch a skill.
 
 ## Delegate model and reasoning effort
 
-The coordinator uses the operator's session settings or the applicable client defaults. Small changes can proceed directly. At Matt's ticket preview, show each deliverable's scope, dependencies, blockers, a provisional model and reasoning effort, and a one-sentence reason. Preserve the approved recommendation and reason on each ticket, including in a local tracker. For an older ticket without a recommendation or a general assignment, record the choice and reason in the handoff.
+At ticket preview, show scope, dependencies, blockers, a professional role grounded in the stack and main failure risk, an available model, reasoning effort and one sentence explaining the choices. Keep the approved recommendation on each ticket, including local ones. For older tickets or other assignments, record it in the handoff.
 
-At dispatch, root checks the model and effort options the current native client can assign to that role. Preserve every explicit operator choice, including the budget. A model-only choice leaves effort to the coordinator. An effort-only choice leaves model to the coordinator. Approval of a coordinator recommendation leaves it coordinator-selected. A client or session default alone leaves a delegate setting unpinned. Keep project restrictions, resource grants and reviewer independence.
+Choose capability and effort separately. Match model capability to the skills and consequences of error. Set effort for the ambiguity, interactions and uncertainty left by available checks. Use comparable outcomes, including defects, interventions and retries, to inform both. Only compare cost among options expected to meet quality requirements. Compare elapsed time and team cost per accepted result, including verification and retries. Use current official client guidance and applicable rates. Refresh stale comparisons and state unknowns.
 
-For coordinator-selected settings, weigh the task's ambiguity, consequences of failure and available verification against current official guidance and pricing for the applicable client and billing arrangement. Compare reliable outcomes on similar work and the total cost per accepted result, including verification and retries. Use observed completion, defects, interventions, elapsed time and total worker usage where available. Reuse evidence while the role, task class, client, available models and pricing remain comparable. Refresh it when relevant inputs change. When comparable results or cost data are missing, state what is unknown and choose using the strongest applicable evidence within the authorized budget.
+Apply the same dispatch rules at every depth.
 
-Root may revise a coordinator-selected setting when it is unavailable or stronger evidence favors another available choice. Keep the original acceptance and all operator selections. Record the original recommendation, final pair, evidence and reason on the ticket **before** starting the delegate. Use the existing handoff for assignments without a ticket. If an operator-selected model or effort is unavailable, or no available pair fits the authorized budget and constraints, record the hold and ask the operator how to proceed. Hold only the affected work and continue independent ready work within existing grants.
+1. Recheck native availability for the role and remaining budget. Honor explicit operator pins independently. A model-only pin leaves effort open and vice versa. Defaults and approval of a recommendation leave choices with root.
+2. Keep the original recommendation. Record the final requested pair, pins and the reason and evidence for any change before launch. Revise unpinned settings for availability, changed requirements or stronger evidence. If a pin cannot be honored or no qualified option fits the constraints, hold that assignment, record why and ask the operator. Continue independent ready work.
+3. Pass the decision and pins in the handoff. Request `model` and `reasoning_effort` with `fork_turns="none"` or equivalent fresh CLI settings. Record each native effective setting when exposed and mark each unexposed setting unknown. Report any mismatch to root and reconcile it before edits or reliance on a required assessment.
 
-At every depth, carry the recommendation, dispatch decision and operator-pinned settings into the fresh handoff. Pass the recorded `model` and `reasoning_effort` with `fork_turns="none"` or the corresponding fresh native CLI settings. If scope, risk or acceptance changes materially, record a revised recommendation and reason before dispatch.
-
-Record the requested settings and each effective setting that native metadata exposes in the existing handoff. Mark individual unexposed settings as unknown. Report any observed mismatch and reconcile it with root before edits or reliance on a required review. On resumption, recover the original recommendation, operator selections and current dispatch decision before redispatch.
+Before escalating, have the owner diagnose the failure. Clarify missing criteria, obtain missing evidence or refer shared tool and access failures to root under [readiness](readiness.md). For a reasoning error, reconsider capability and effort under the same pins, quality bar and budget.
 
 ## Worker handoff and integration
 
-Before dependent dispatch, root applies [project-aware readiness](readiness.md)
-to the selected task and required planning/implementation/review roles. Reuse the
-project's authoritative instructions or profile. Identify required capabilities,
-quality policy, permitted probes and native routes, relevant runtime, plugin,
-skill and config identities, startup and recovery rules, and shared resources. A catalog or configured
-MCP name establishes no working access. Equivalent implementation roles require
-the same qualified access, relevant identities and quality policy except an
-explicit approved treatment; different projects/roles retain their own sets.
+Before starting any dependent assignment, root checks that each prerequisite, including external ones, is integrated and its required acceptance evidence passes regardless of issue state. Apply [readiness](readiness.md) and [capacity and phase rules](#helper-grants-and-review-phases). Continue independent ready work when blocked.
 
-Root qualifies actual intended launch contexts using existing tools and bounded
-checks, without a model call per probe/event. Declare resource concurrency,
-identity/owner, lease lifetime, wait bound and positively owned cleanup; exercise
-the selected multi-context seam when needed, including persistent MCP clients or
-exclusive tools. Preserve independent review contexts and stricter root-only
-operations. Readiness grants no OS isolation or native authority. A ready fact
-does not reserve a resource: root still orders current leases before operations.
+Give **every worker** absolute paths to the active Codex Home's `workflow/SOUL.md` and `workflow/IDENTITY.md` and require the [startup reads](../AGENTS.md) before work. Return loading gaps to root. Include the resolved execution reference and project instructions.
 
-Use existing project and native facilities to qualify required capabilities.
-Record status, grants, and any shared blocker, resolver and next action in the
-existing handoff, ticket or PR. Block
-only dependent dispatch. A shared failure goes to root once and independent
-ready work may continue. Root resolves within existing
-authorization, verifies recovery and invalidates affected facts/epochs before
-reuse. Workers report the shared failure instead of separately diagnosing or
-repairing it. Never silently change auth, trust, hooks, models, plugins or global
-configuration, or substitute a fallback that weakens acceptance. For selected
-trials, preserve failed attempts, waits, costs and comparison-invalidating
-environmental mismatches.
+Use the [handoff](templates/execution-record.md) to point each worker to its scope, exclusions, approved criteria and public test seams. Include settings, launch context, owned paths, permissions, evidence, resources and helper grant (zero by default). Confirm base, assignment and settings before edits. Resolve conflicts with root.
 
-Include the readiness requirements/qualification pointer, actual selected
-launch/cwd and identity bounds, permitted operations, resource owner/lease/wait/
-cleanup grant and root's one shared-failure resolver. Reuse valid facts rather
-than broad rediscovery; missing or unexposed required facts remain explicit
-blockers. Keep fresh-context loading, helper quotas, TDD and required independent
-review/final acceptance unchanged.
+Give each branch and worktree one writer at a time. Inspect before reuse and preserve unrelated work. For Story tickets, corrections and QA amendments, follow the isolated ticket procedure in `implement-spec` through synchronization with the integration tip. Require `mattpocock-skills:tdd` for behavior and [verification](#verification-ownership-and-cadence) on the synchronized result. Check prose and simple configuration directly. Extra checkpoint commits remain opt-in.
 
-Give every fresh-context implementation worker one selected ticket and its acceptance criteria, approved spec and decision pointers, assigned branch/worktree and ticket base commit, current integration branch/tip, original immutable scope baseline, relevant project instructions, this installed reference's resolved path, approved validation seams, resource/evidence ownership, and role-limited authorization. Use a self-contained handoff with the [dispatch settings](#delegate-model-and-reasoning-effort). Instruct the worker to report any observed mismatch and wait for root's decision before editing. Include the [effective limits and outstanding allocations](#helper-grants-and-review-phases), root's concurrent helper budget (explicitly zero when ungranted), permitted roles, bounded sources/revisions, permissions/output locations and resource allowances. Preserve one accountable writer per assigned branch. Include this explicit instruction in every implementation or review-fix worker handoff:
-
-> Use `mattpocock-skills:tdd` at the approved public seam. Run one failing behavior test, confirm the intended RED, make the smallest implementation that satisfies it, and observe GREEN before the next slice. Derive expected results independently. Refactor at Matt's code-review stage and rerun affected checks. For documentation or simple configuration, validate the actual contract directly. Return the behavior, command, outcome and any required gap in the handoff. Additional checkpoint commits remain opt-in.
-
-Resolve the active Codex home (`$CODEX_HOME`, otherwise `$HOME/.codex`) and include absolute pointers to its `workflow/SOUL.md` and `workflow/IDENTITY.md` in every worker handoff. Explicitly require fresh-context workers to read both before starting. Inherited-context workers must verify that the actual contents from those active files are loaded; if that cannot be verified, read both. A filename, a summary, or an echoed handoff is not proof of loading. Report missing or unreadable files accurately and return any loading gap to the coordinator. Resolve these references independently of the project/worktree directory and plugin caches. Coordinators follow the same reading rule at session start.
-
-Use the installed Matt debugging and review skills when relevant, alongside project-specific checks. Resolve the real project test runner. Directly inspect documentation/configuration contracts instead of manufacturing prose assertions. Do not add a framework, CI, hooks, or a watcher merely to coordinate the workflow.
-
-Start each ticket in an isolated worktree/branch based on the current integration tip. Inspect any existing worktree and preserve work; do not blindly reset an unrelated or dirty branch. Before reporting ready, merge the current integration tip into the worker branch, resolve conflicts, and apply the [verification cadence](#verification-ownership-and-cadence) to the integrated change. Return the ticket base and result revisions, the affected behavior, the check and its outcome, and any required gaps. Root verifies the submitted revision and evidence, integrates the result and checks changes made by integration. Integrate accepted results promptly rather than waiting for a whole batch.
-
-A prerequisite is available only when its work is integrated and its required acceptance evidence passes, even if its issue remains open. Check both conditions before starting dependent work. Verify out-of-scope prerequisites the same way. Missing required operational evidence is a blocker; local tests alone cannot substitute for it.
-
-Collect the implementer's cleanup sign-off with the ticket handoff. Once root has verified that the exact submitted commit is reachable from the integration ref and the affected acceptance checks passed, perform [task file cleanup](#clean-up-task-files). A missing sign-off leaves the files in place and the accepted integration stands.
+Root verifies the submission. Grant Matt’s fresh merger exclusive write access to the integration branch and worktree solely to merge that commit at the pinned tip. No product edits, tracker writes or target-branch merge. On drift or conflict, stop and return synchronization and checks to the implementer. Root verifies the resulting tip, reachability and affected acceptance before releasing dependencies or applying [cleanup](#clean-up-task-files). Record implementer worktrees as retained for Matt’s post-review cleanup step. Missing sign-off keeps files in place without invalidating acceptance.
 
 ### Handoff and deferral
 
-When work changes owners or is deferred, root puts the working revision, any blocker and one next action in the existing ticket or PR. Name each retained path and why it is needed in the closeout. Keep the smallest set of inputs and evidence that lets the next owner resume, along with unintegrated work and files with live consumers. For example, keep the failure trace needed for diagnosis and release the rebuildable compiler output beside it. Root verifies that the revision and retained files are accessible, then follows [task file cleanup](#clean-up-task-files) using the implementer's exact-path sign-off. If the original implementer is unavailable, the replacement inspects the current paths before signing.
+When work pauses or changes hands, root updates the handoff with the working revision, any blocker and resolver, and one next action. Name retained paths and reasons. Verify the revision and necessary files remain accessible before [cleanup](#clean-up-task-files).
 
 ## Clean up task files
 
@@ -105,46 +65,35 @@ Apply this procedure to every task, goal and story at integration, merge, comple
 
 ## Helper grants and review phases
 
-Choose the smallest team that can advance independent work or meet a required review. Work directly when coordination adds more than it saves. At startup and before each grant or dispatch, root checks the tightest applicable host, project, operator, resource and phase limits. Respect each session's native limits as well as shared constraints. An exclusive resource can block a particular assignment while unrelated work continues. Direct tool calls consume tool capacity and budget without occupying worker slots.
+Use the smallest useful team. Before dispatch, read the selected workflow and [qualify the actual capabilities](readiness.md) in the intended roles. Honor its roles, sequence, required overlap, independence, continuation and outputs within the grant. If a role is unavailable, use only a permitted, verified equivalent that preserves these requirements and acceptance. Otherwise hold the dependent step, record the blocker, resolver and next action and continue independent ready work.
 
-Record the usable capacity and its basis in the existing handoff. Distinguish configuration, native availability and observed overlap. A higher configured value alone proves no concurrency. Reuse compatible native evidence or qualify the needed overlap with a bounded authorized check. Count its participants, record native ancestry, fresh contexts and overlapping activity, and reconcile completion and resources. Unknown headroom grants no extra dispatch.
+### Count capacity and check that work can finish
 
-Across all sessions, exclude only the coordinating root. Count each active or unresolved worker once, including waiting owners, descendants, reviewers, evidence operators and separate native roots. A separate root has its own depth origin and counts by its assigned role. Add only **unused** granted slots. Filling a reserved position replaces that reservation in the count. Keep the sum within effective capacity and at most three simultaneous implementers, including any reserved implementation positions.
+At startup and before each grant or dispatch, root applies the tightest host, project, operator, resource and phase limits, including per-session limits. Record usable capacity and its basis in the handoff. Distinguish configuration, native availability and observed overlap. Reuse compatible evidence or qualify needed overlap with a bounded authorized check. Count the participants, verify concurrent activity in fresh contexts and reconcile their release. Unknown headroom grants no extra dispatch.
 
-Root grants each ticket a bounded concurrent budget, roles, source pins and permissions, including any [staged artwork](#delegate-a-collection-of-assets). An implementer can request assistance for a specialized workflow and use fresh delegates within its grant without another user confirmation or per-child root approval. Return extensions, new roles or sources, exclusive or contested resources and recovery decisions to root. Root alone reduces, transfers or releases reservations. A spare slot alone grants no purpose or authority.
+1. Across sessions exclude only the coordinating root. Count each active or unresolved worker once, including mergers, waiting owners, descendants, reviewers, evidence operators and separate native roots. Add unused reservations only. Starting a worker in its reserved position replaces that reservation. Direct tool calls consume resources and budget without occupying worker slots.
+2. Keep at most **three simultaneous implementers**, including reserved positions and specialist production writers. Count a separate native root by its assigned role. Check the proposed grant against both worker and implementer limits.
+3. Before admitting work, trace how at least one owner can complete its assignment and release capacity **after** admission. Include waiting owners, all required concurrent roles and the order of resource leases. Count a future release only if its holder can finish or safely hand off without waiting on those same slots or resources. Queue any request that would close the last such path. Prioritize required checks over optional exploration.
 
-Ticket helpers belong exclusively to one implementer and normally are that implementer's native children at depth2 from root. Root directly spawns its own research, cross-ticket assessments and final reviews within the same capacity. Record logical owner separately from native parent/path/depth: a root-spawned delegate is depth1 even when assigned a ticket owner. Another implementer may not assign, redirect, borrow or share an owner's helper or transcript. Root may resolve blockers and manage lifecycle; transferring useful findings does not transfer ownership. Unrelated work requires a new grant and fresh context after the old allocation is reconciled.
+For a required parallel pair, root reserves both positions together. The authorized owner launches both reviewers in parallel. Allow up to two concurrent pairs during implementation, exactly two independent reviewers each. Use fresh isolated contexts on the same pinned revision and complete range with the selected criteria. Keep reports separate and withhold peer findings until both return. The owner returns separate ticket assessments with the synthesis. Root owns cross-ticket and [final Story review](#review-and-one-pr). An incomplete pair blocks clearance. Final Story review allows zero implementers and only the two root-owned Standards and Spec reviewers after integration. Specialist assessments remain separate.
 
-| Phase | Active implementers | Helpers/reviewers | Admission rule |
-| --- | --- | --- | --- |
-| Normal implementation | At most three | Flexible exclusive per-ticket budgets and root delegates | Workers and unused reservations fit effective capacity. Uneven allocations are allowed. |
-| Selected independent pairs | Owners remain counted | Exactly two independent reviewers per selected assessment; up to two concurrent pairs | Root reserves both positions of each pair. A pair has no third reviewer. |
-| Final Matt Standards/Spec review | Zero | At most two root-owned independent review delegates | All selected implementation is integrated before the required pair starts |
+### Grant only the required work
 
-The pair rule applies when the selected method requires two independent parallel assessments. Admit only the pairs that fit actual capacity, reservations and project resources; postpone other dispatch or await released positions when needed. Do not weaken a required pair into serial or partial review. Both reviewers receive the same owner's pinned source revision and complete review range, selected native criteria and independent fresh contexts. The owner withholds each reviewer's findings from its peer until both return, then synthesizes and preserves the separate assessments. Root owns cross-ticket and final synthesis. If a pair cannot be admitted or completed, its gate stays pending. Other explicitly granted independent work can use remaining capacity without adding a third reviewer to a pair.
+Root records each grant's ticket, concurrent budget, exclusive owner, roles, required assessments versus optional work, pinned sources, permissions, outputs and resource allowances. Give each destination one writer. No workflow has a separate pool or automatic authority.
 
-A request identifies the owner/ticket, concurrent budget, permitted roles, optional exploration versus required independent review, bounded sources/revisions, output destination and any evidence/resource allowance. Root records its grant and reservation. The implementer keeps concise ticket-owned evidence for each helper's identity, logical owner, actual native parent/path/depth, `fork_turns="none"`, role/purpose, source pin, authority/output, status, findings and release/recovery; it reports pointers to root for the shared record. Only root increases, reassigns or releases global allocations. While queued, continue authorized independent work or optional exploration inline. Missing mandatory review remains a gate.
+- **Read-only helpers and reviewers** inspect granted sources and return findings with source pointers. Allow only named disposable tests, probes, browser actions or evidence beyond inspection. Grant Matt’s optional explorer a shared notes destination outside the repository. No source edits, commits, merges or changes to trackers, canonical records, native state or accounts.
+- **Generation-only workers** may write only named [artifacts in task staging](#delegate-a-collection-of-assets).
+- **Production writers** require a separate root assignment as an implementer, with an [isolated branch, worktree and verification](#worker-handoff-and-integration). Only the specialist may edit those destinations during the assignment. A helper grant never conveys production rights.
 
-Every helper/reviewer uses `fork_turns="none"` and a self-contained bounded prompt. Use this handoff checklist; a budget is not permission to inherit the owner's transcript:
+Within its grant the implementer may dispatch fresh helpers or generation-only workers without further approval. Root dispatches its own research, cross-ticket assessments and final reviews. Apply the [worker handoff](#worker-handoff-and-integration) and [dispatch settings](#delegate-model-and-reasoning-effort) at every depth. Include the grant, exact source paths and revisions, full assessment range, required deliverables, recipients and completion or cancellation reporting. Start with `fork_turns="none"` or equivalent fresh context. Mergers, helpers, reviewers and generation-only workers cannot delegate or invoke another coordinator. These restrictions are procedural. Verify native enforcement separately.
 
-- Active Codex-home SOUL/IDENTITY absolute paths and actual loading requirement; applicable project instructions and resolved execution reference.
-- Root grant pointer, exclusive owner/ticket, granted role/purpose and whether the review is required. Include the selected model, effort and reason under the [dispatch policy](#delegate-model-and-reasoning-effort).
-- Exact permitted source paths, pinned revision and full review range; no other ticket history or peer findings.
-- Inspection/findings authority only; no source edits, commits, merges, tracker/canonical/native/account mutations or descendants.
-- Expected findings/source pointers, owner and output destination; named bounded disposable evidence/test/probe/browser allowance and resource ownership if explicitly granted, otherwise none.
-- Completion/cancellation reporting to the owner; owner reports native status, partial findings, outstanding acceptance and resource reconciliation to root.
+Record identity and actual native parent, path and depth separately from logical ownership. A root-launched ticket helper remains that owner's alone. Each native root starts its own depth count. Continue the same worker only within its assignment as the method permits. Never lend workers or share ticket transcripts. Bring extensions, exclusive or contested access and recovery decisions to root.
 
-Do not pass implementer mutation authority to a delegate. Delegates return findings; authorized writers persist necessary notes. A named bounded evidence allowance grants only its stated actions/artifacts and does not authorize source changes or descendants. Respect stricter project root-only operations and resource restrictions. Freshness and depth are independent; in Codex0.169 V2, `max_depth` is V1-only and ignored. The no-helper-descendants rule, exclusive ownership and read-only authority are procedural controls, not native depth enforcement or OS/tool sandbox isolation. Verify installed backend behavior before making stronger claims.
-
-The implementer manages its helpers' work and reports completion, failure or cancellation. A normally completed helper can be replaced within the same still-reserved budget after the owner verifies native completion, no descendants and permitted resource/output cleanup and reports evidence to root; this does not release or transfer the global reservation or widen its grant. Failures, cancellation, uncertain liveness and contested resources require root's recovery decision before replacement. Root reconciles that evidence before releasing or reassigning global capacity. A cancellation request, stale row, absent reply or unloaded native context does not prove release. Preserve partial findings and pending required review; use [recover.md](recover.md) when liveness or ownership is uncertain. Root can release a reconciled allocation and grant a fresh helper to another owner; it cannot turn a continuing helper into a shared one.
-
-Focused research and review skills use the same budgets and permissions, with no extra pool or recursive fan-out. For native implement-spec exploration and Matt research, keep authorship with the assigned writer: delegates return findings and authorized writers create notes. A skill's subagent request must fit a concrete existing root grant. Preserve selected independent parallel review methods. Helpers/reviewers cannot invoke another coordinator or spawn descendants; do not copy or edit plugin caches.
+The owner reports status, outputs, findings, pending checks and resource reconciliation to root. After verifying normal native completion, no descendants and permitted cleanup, the owner may use the same reserved helper slot for a fresh helper within the grant unless the workflow requires continuation. Root alone changes, transfers or releases reservations after reconciliation. For failure, cancellation or uncertainty, [recover before replacement](recover.md#recover-owners-and-allocations).
 
 ### Delegate a collection of assets
 
-A **generation-only worker** uses one worker slot and may write only the named artifacts in a dedicated task staging directory. Keep helpers and reviewers read-only. Count anyone editing production files as an implementer, with a separate assignment and exclusive destinations. The owning implementer alone imports selected outputs into its ticket. Root integrates the ticket.
-
-Use the same fresh context, owner, dispatch settings, source pins, lifecycle and no-descendants rules as for helpers. Replace the findings-only permission with the exact staging grant. A specialized workflow can use an existing grant directly. Return any extension to root before acting. For example, permission to deliver two illustrations leaves a third poster, a different destination or a new reference outside the grant.
+Apply the same fresh handoff and lifecycle to each generation-only worker. Grant a dedicated staging directory and exact output paths. The owning implementer alone imports selected outputs. New references, destinations or additional assets require a grant extension.
 
 - **Dispatch.** Name one owner, intended surfaces and sizes, permitted references and revisions, shared style, variants, constraints, allowed tools and budget, individual output paths, checks and handoff destination. Give each path one writer.
 - **While waiting.** Continue independent work. Wait at the first step that consumes the asset. A partial file or notification alone cannot unlock it.
@@ -153,67 +102,69 @@ Use the same fresh context, owner, dispatch settings, source pins, lifecycle and
 
 ### Allocation walkthroughs
 
-These simulated decisions exercise the contract. Report live native overlap separately.
+These are simulated decisions. Report live native overlap separately.
 
 | Scenario | Admission or recovery decision |
 | --- | --- |
-| One small documentation correction | Root edits and checks directly. A tool call uses zero worker slots. |
-| Host allows three workers. Two owners are active and one needs a review pair. | Queue both reviewers until two slots are available together. Keep the required review pending. |
-| Host and operator allow eight, project allows four | Two owners and two helpers fit. Reject a fifth worker even in a separate session. |
-| Configuration allows eight, actual headroom unknown | Continue existing authorized work. Verify capacity before adding workers. |
-| Seven slots verified and permitted, three independent implementations | Two owners each need an independent pair on their pinned changes. Three owners plus four reviewers fit. A fourth implementer remains disallowed. |
-| Five slots, two waiting owners, one separate evidence root, one helper running against a two-slot grant | Four workers plus one unused reservation fill capacity. Only the granted second helper can start. Cancellation of the first leaves its slot occupied until reconciled. |
-| A workflow needs another owner's helper or an exclusive tool | Return to root. Preserve the helper's owner and transcript. Order resource leases or request a new fresh helper within capacity. |
-| Requested effort unavailable | Preserve an operator pin and ask how to proceed. For a coordinator choice, record the available alternative and reason before dispatch. Retain the original recommendation and mark any unobserved effective setting unknown. Continue unaffected work. |
-| Final whole-spec review | After integration and release of implementers, reserve both slots for Standards and Spec on the same baseline and head in independent contexts. |
+| An owner needs a production specialist and an independent reviewer alongside it. | With three slots, count two implementers and one read-only reviewer. The specialist alone edits the assigned component. The reviewer independently inspects a pinned snapshot while the writer remains available. Continue with the same writer for required revisions and recheck changed work. |
+| A required specialist cannot access the target. | Qualify a substitute only if the workflow and project allow it. Without one, keep the assessment pending and advance unrelated work. |
+| Three slots, two proposed owners each need a pair before finishing. | Start one owner. Queue the second. If an optional helper occupies a slot, let it finish independently and reconcile its release. Then reserve both remaining slots together and launch the pair. |
+| An owner holds the only test device its reviewer needs. | Arrange and verify safe handoff before the owner waits. Order device access within the parallel review if permitted. If simultaneous device access is required, hold the pair until it is available. |
+| Five slots, two waiting owners, a separate evidence root and one interrupted helper on a two-slot grant. | Four outstanding workers plus one unused reservation fill capacity. Preserve the helper and its outputs. If still running, return to that worker. Otherwise verify termination and cleanup before root reassigns its slot. The spare reservation belongs only to its grant. |
 
 ## Verification ownership and cadence
 
-Choose checks that establish the affected acceptance criteria. Honor the project's required checks, CI gates and coverage policy. Verify documentation and simple configuration against the actual contract. Exercise meaningful security and integration changes at the boundary they affect. Finish when the applicable checks and required reviews pass.
+Use the project's actual runner and required checks, CI and coverage policy. Exercise security and integration changes at the affected boundary. Coordinate [resource access](readiness.md) before waiting. Verify a running service's source, process owner, ports and state. Isolate or serialize per project rules. Root records and resolves circular waits by safely releasing or reordering leases. Reassess blocked acceptance and ready work on native events without adding watchers.
 
-Coordinate helper/reviewer grants with shared verification access before waiting. Identify the source revision under test, service/process owner, ports, mutable state, permitted operations, and evidence owner/location. Use existing resource isolation when supported; otherwise follow the project's serialization or lock convention. Do not accept a convenient running server without evidence that its process and state belong to the source under review. Project restrictions on native operations, tests, probes, and browser actions remain binding.
+- The implementer runs focused checks. For behavior changes, test a valid control and any reported failure. For shared or risky behavior, reference the approved criterion once in existing acceptance evidence. Trace affected readers, writers, transitions and history. Sample timing, retries and recovery by risk. Before review, link relevant paths, control and likely failure to results at the tested revision and flag unverified paths. Retain regression tests where practical. Review the complete ticket through final edits and obtain required assessments. Return base and result revisions, affected behavior, actual RED and GREEN for behavioral changes, required coverage measurements and any gaps.
+- Root verifies the revision and source evidence directly. Assign integrated checks of affected callers, prior fixes and cross-ticket interactions to an authorized worker. Return incomplete work to the same owner. Require affected acceptance to pass before unlocking dependencies.
+- Once all selected tickets are integrated, verify affected acceptance and run [whole-Story review](#review-and-one-pr). Use focused checks for corrections. Broaden checks when impact is uncertain, failures recur or the project requires it.
+- After resolving findings and completing any required reassessment, require the full project suite and applicable gates to pass on the final integrated Story or amendment before QA. Compatible results for that exact revision count. If verification fails, resolve the failure, apply the correction procedure to any edits and verify the resulting candidate again.
 
-Root orders resource access and delegate grants to avoid cycles between resource holders and owners awaiting findings. If a delegate needs a resource held by its waiting owner, release or reorder the contested allocation safely within project conventions and record the wait/resolver before proceeding. Reassess grants and ready work after completion, failure, accepted integration, blocker changes, or resource release; prioritize blocked acceptance and dependency unlocking when they limit progress. Use native activity/notifications, not a watcher or polling service.
-
-- The implementer runs the focused check and reviews the complete ticket range, including earlier commits and final edits. Return the base and result revisions, affected behavior, command and outcome in the handoff. Include actual RED and GREEN for TDD, measured coverage when required, and any outstanding required check.
-- Root reviews the submitted result and checks the compatibility of its evidence with the integrated revision. Verify affected acceptance before unlocking dependent work. Reuse applicable worker checks and repeat those affected by integration.
-- After all selected work is integrated, root verifies that the required gates cover the current result and runs the independent Matt Standards/Spec review against the original baseline and current integrated revision.
-
-Record a live operation, the tested revision and inputs, relevant environment identity, and observed outcome once in the existing handoff, ticket or PR. Workers and later sessions link or reuse that result when it still covers the changed behavior and the relevant source, inputs, tools, environment and resource state remain compatible. Repeat the affected check after a material change, a related failure, a live-state requirement or an approved plan requirement. Name the required check and resolver when evidence is missing.
+Record the operation, tested revision, inputs, relevant environment and outcome once. For intermediate checks, reuse results across workers and sessions while behavior, source, inputs, tools, environment and resource state remain compatible. Repeat affected checks after material change, related failure or when live state or an approved plan requires it. Record the missing check and resolver for any required gap.
 
 ### Examples of acceptance checks
 
-These are walkthroughs for consuming projects. Apply their existing project and CI gates in both cases.
+- Check the privacy rule for a legacy monetary target on display, during editing and when reopened from history. Verify an ordinary nonmonetary target still displays normally. Missing history evidence leaves that check open.
+- Save A normally. Delay another save of A until B opens. B must stay unchanged and both the list and reopened A must show the edit. Repeat with a newer edit to A before the response arrives. The newer edit must survive in both views.
 
-- **Report parser.** Pass a saved test report to the public parser. For a report with seven passes and two failures, expect nine tests in total. This check is sufficient when only the total calculation changed.
-- **Test launcher.** If the launcher changes, invoke the supported wrapper on the intended host. Observe it start the intended test runner with the selected configuration. Record the operation, tested revision, host, runner and result in the existing ticket or PR. Reuse the result until the launcher or relevant environment changes, a related failure occurs or acceptance requires a fresh run.
-
-Validate the contract directly with the allocation walkthroughs above, plus mandatory review queued behind optional exploration and shared-resource wait ordering. For routing changes, walk through selections and mismatch decisions at the handoff. Check selected native review methods against phase rules without inventing UI work. Walkthroughs establish procedural compatibility, not runtime enforcement. For an approved live trial, capture useful owned helpers' root budget, identity/owner/native ancestry, source pins, fresh handoffs, observed activity, returned findings and reconciled release. Inspect scoped native activity/command evidence for read-only/no-descendant observations; worker assertions alone are insufficient. Keep raw private logs outside Git and record required evidence gaps explicitly.
+For workflow changes, walk through affected routing, recovery, [allocation](#allocation-walkthroughs) and review decisions, including mandatory pairs queued behind exploration and shared-resource waits. Distinguish walkthroughs from live enforcement. For approved live trials, verify native activity and commands against each grant, ancestry, pinned sources, freshness, actual access, findings and release. Preserve attempts, waits, costs, gaps and comparison-invalidating differences. Worker assertions alone cannot prove restrictions held.
 
 ## Standalone review
 
-For a bounded ticket, pin the starting revision before edits. When authorized, follow Matt’s `implement` order and commit only owned work before review. Commit fixes separately within that grant. Without commit authority, leave the index and history untouched and review the working changes directly. A review request alone grants no permission to edit, commit, push, publish reports, update a PR or close issues.
+Keep small direct fixes local by default. Standalone Matt `implement` and `code-review` require the [independent pair](#helper-grants-and-review-phases). For `implement`, pin the session start before edits to include every session commit. Commit only owned work. Without commit authority, leave the index and history untouched and hold the commit step. Review alone grants no permission to edit, commit, push, publish reports, update a PR or close issues.
 
-For `code-review`, resolve the requested fixed point and HEAD to commits. Establish the exact owned paths and changes from the request and starting state. For wholly owned paths use these commands from the repository root, replacing the placeholders with the pinned revisions and individually quoted paths.
+Follow `code-review` for the fixed point, source discovery, inspections and reporting. Pin both revisions. Limit its commands to owned changes when unrelated work is present. Use literal pathspecs. Include owned new files and inspect staged and unstaged changes separately if they cancel. For mixed files supply only owned hunks. Resolve uncertain ownership before sharing.
 
-```text
-git --literal-pathspecs log <base>..<head> --oneline -- <paths>
-git --literal-pathspecs diff --merge-base <base> -- <paths>
-git --literal-pathspecs ls-files --others --exclude-standard -- <paths>
-```
-
-Include the actual contents of owned new files. Check staged and unstaged diffs separately if changes cancel out. An empty commit list or tracked diff alone cannot establish that the review is empty. Exclude unrelated edits, including within shared files. Supply only the owned hunks there and resolve uncertain ownership before sharing.
-
-Give both [independent reviewers](#helper-grants-and-review-phases) the same pinned scope, commit list, scoped commands and owned changes, including new files. Keep the native Standards and Spec criteria and reports separate. If the inputs change during review, refresh the scope and repeat the affected assessment with both reviewers. For an integrated Story, retain the full range below.
+Keep the selected Matt skill’s verification and review sequence. Apply the [correction and reassessment procedure](#review-and-one-pr) within the grant. A review-only request stops at the separate reports and synthesis.
 
 ## Review and one PR
 
-Maintain one integration PR for the selected scope; resume it when it remains open. A draft may open after the first ticket integration. Use accurate original issue references; include closing references only for work this PR will fully complete, and do not promise closure of a partially implemented parent spec. Keep issues open until their expected completion event unless the project's tracker conventions require otherwise.
+Open one draft integration PR after the first ticket merge. Reuse it through corrections and approved QA amendments. Keep accurate closing references only for fully covered original issues. Follow the tracker’s completion rules.
 
-After all selected tickets are integrated, root admits Matt's final independent Standards/Spec pair with zero active implementers and at most two inspection/review delegates, using the phase and independence rules above. Give both fresh reviewers the same immutable starting revision and integrated head. The Standards axis checks project conventions and engineering quality. The Spec axis checks approved behavior and exclusions. Preserve both axes and the native review criteria. Required additional security analysis reuses or awaits release of those allocations. Give the combined findings to one fresh Matt implementer using the same TDD handoff and integration PR. Refactor during review, rerun affected checks and review the changed result. Broaden review when changed scope or unresolved concerns justify it. Preserve required parallel assessment.
+Apply [phase limits](#helper-grants-and-review-phases) to every round. Complete specialist checks outside the final pair. They cannot replace either reviewer.
 
-Record actual checks, environments, and outcomes; distinguish optional unperformed checks from required missing evidence. Override any native unconditional ready step: missing required verification keeps the PR in draft. An in-progress draft is not ready for user QA. Request QA only after the original selected implementation, combined review, and required checks are complete. Publication and ready-for-review are intermediate milestones; neither proves an authorized final merge or issue closure.
+1. Invoke Matt’s `code-review` on the [complete owned change](#standalone-review) from the original baseline through the same current revision, including owned uncommitted and new material. Give both reviewers direct access to source evidence and original scope. Withhold prior verdicts and peer findings. A skipped Spec assessment leaves clearance pending.
+2. An incorrectly pinned, incomplete, interrupted or otherwise invalid pair cannot establish review completion. Preserve partial evidence and [reconcile workers](recover.md#recover-owners-and-allocations). Restore missing inputs and repeat the full pair on the current revision. Late reports or evidence cannot restore clearance. Never combine verdicts across rounds.
+3. After both reports return, root links the separate originals in the [handoff](templates/execution-record.md). Track each finding by round, axis and position with its rule, impact, cause, disposition and evidence at the tested revision. Keep optional judgments separate from reproduced defects. Justify dismissals with evidence. Carry open findings through recovery, revision changes and later clean reports until root verifies resolution.
 
-At handoff, link the integrated revisions, reviews and required check outcomes in the same PR. For a human wait, put the working revision, blocker and next action in the existing ticket or PR. Apply [task file cleanup](#clean-up-task-files) to proposed worktree removals.
+   For each behavioral finding, compare a counterexample with the approved rule and verify prior behavior at the relevant revisions. Record late discovery (a missed path already failed), recurrence (the same assumption failed after a verified fix), regression (a change broke working behavior) or unresolved product interpretation (link the decision needed). If unsure, record the gap and next check. File history alone proves none of these. Classification determines neither severity nor readiness.
 
-Continue original user QA and approved amendments under [qa.md](qa.md). For acceptance, separate final-merge authorization, current-revision requirements, and actual merge/issue verification, use [complete.md](complete.md). Do not report readiness as merged completion.
+4. For corrections, give one fresh implementer both complete reports, prior fixes, approved scope and the [worker handoff](#worker-handoff-and-integration). Require a disposition per finding, fixes across affected paths and regression checks for reported and neighboring cases. Count each failed assumption once across both reports and again only on recurrence.
+
+   - On the second occurrence, explain what the earlier checks missed, reconsider the design or test assumption and broaden verification.
+   - On the third, reassess the design. Root independently verifies the counterexample evidence before deciding on reassessment.
+   - On further occurrences, revisit the abstraction, requirement or verification method.
+
+5. Root verifies each disposition and its evidence, returning incomplete work to the same implementer. After integration, check affected behavior and prior fixes. Compare all changes since the last valid review with its scope and evidence. A correction requires a fresh pair in any of these cases.
+
+   - It changes approved scope or acceptance criteria. Obtain approval before implementing the change.
+   - It introduces a design decision outside the reviewed design.
+   - It changes a reviewed interface, compatibility guarantee or shared behavioral contract.
+   - It invalidates an assumption affecting other reviewed behavior.
+
+   Also reassess when the project requires it or root cannot establish that the review still applies. Otherwise proceed to final verification without another pair. Record the reviewed and corrected revisions, decision and reason in the existing handoff. For reassessment, repeat this procedure from step 1 on the complete range from the original baseline. Evaluate any further corrections against the new assessment.
+
+Keep or return the PR to draft while any required scope, criteria, assessment, finding or check remains unresolved. Record the blocker, resolver and next action there. Distinguish skipped optional checks from missing required evidence. Before completing Matt’s PR step, root confirms both assessments are complete, verifies every disposition and checks that any required reassessment and [final verification](#verification-ownership-and-cadence) are complete and successful. Include both reports within the grant. Link revisions, checks, environments and outcomes. Request user QA and apply [task file cleanup](#clean-up-task-files).
+
+Use [qa.md](qa.md) for user QA and approved amendments and [complete.md](complete.md) for acceptance and merge verification. Final target-branch merge, release and deployment each require separate authority.

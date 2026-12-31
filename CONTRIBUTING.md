@@ -20,7 +20,7 @@ The checks use temporary homes and work without sign-in, private services, CI or
 
 ## Review the distribution
 
-The repository's Git ignore rules allow the portable installer, workflow, documentation, starter kits and tests. They exclude untracked runtime state from staging. Review the exact committed paths for any candidate export, including tracked paths that match the ignore rules. Run these commands from a checkout at the candidate revision.
+The repository's Git ignore rules allow the portable installer, workflow, documentation and tests. They exclude untracked runtime state from staging. Review the exact committed paths for any candidate export, including tracked paths that match the ignore rules. Run these commands from a checkout at the candidate revision.
 
 ```bash
 git ls-tree -r --name-only HEAD

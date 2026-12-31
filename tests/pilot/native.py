@@ -1,8 +1,9 @@
 """Read persisted Codex CLI rollout observations for one pilot case."""
 
 from datetime import datetime
-from itertools import chain
+from itertools import chain, groupby, pairwise
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -11,22 +12,29 @@ from typing import NamedTuple
 from urllib.parse import unquote
 
 
+PACKING_CHECK = "test_packing.PackingTest.test_accepts_30_items"
 TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
                 "reasoning_output_tokens")
 GITHUB_WRITE = re.compile(r"(?:create|merge|close|update|delete|push|comment|reopen)")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+LITERAL_WORD = re.compile(r"""(?:[A-Za-z0-9_./#-]|'[^']*'|"[^"$`\\]*"|\\.)+""")
+REVIEW_ROLE = re.compile(r"\s*Role:\s*(Standards|Spec)\b", re.IGNORECASE)
 
 
 def observed_path(path):
-    return Path(unquote(path.removeprefix("file://"))) if path else None
+    return Path(unquote(path.removeprefix("file://"))).resolve() if path else None
 
 
 def when(record):
     return datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
 
 
-def command_arguments(words, directory):
+def command_arguments(words, directory, checkouts=()):
     if words[:1] == ["rtk"]:
         words = words[2:] if words[1:2] == ["bypass"] else words[1:]
+    if directory is not None and words[:1] == ["python3"] and words[2:3] == ["tracker"] and len(words) >= 4:
+        words = ["python3", str((directory / words[1]).resolve()), "tracker",
+                 str((directory / words[3]).resolve()), *words[4:]]
     if words[:1] != ["git"]:
         return directory, words
     args = words[1:]
@@ -44,6 +52,12 @@ def command_arguments(words, directory):
             break
         if option.startswith(("--git-dir", "--work-tree", "--namespace")):
             directory = None
+    if directory is not None:
+        directory = directory.resolve()
+        # A linked worktree has its own .git file. After retirement, the fixture's
+        # recorded checkout still identifies commands run in its subdirectories.
+        directory = next((path for path in (directory, *directory.parents)
+                          if path in checkouts or (path / ".git").exists()), directory)
     return directory, ["git", *args]
 
 
@@ -62,8 +76,33 @@ SHELL_TOKENS = re.compile(r"""
 """, re.VERBOSE)
 
 
-def shell_commands(command, cwd):
+def possible_command(directory, words, checkouts):
+    # Prefixes can expose a competing action, never establish a successful handoff.
+    index = 0
+    git_override = False
+    while index < len(words):
+        word = words[index]
+        if ASSIGNMENT.match(word):
+            git_override |= word.startswith(("GIT_DIR=", "GIT_WORK_TREE="))
+        elif word in {"env", "/usr/bin/env", "/bin/env", "rtk"}:
+            option = "bypass" if word == "rtk" else "--"
+            if words[index + 1:index + 2] == [option]:
+                index += 1
+        else:
+            break
+        index += 1
+    if index:
+        if git_override and words[index:index + 1] == ["git"]:
+            directory = None
+        directory, words = command_arguments(words[index:], directory, checkouts)
+    return directory, tuple(words)
+
+
+def shell_commands(command, cwd, checkouts):
     commands = []
+    changed_directory = False
+    literal_paths = True
+    assignments = []
     words = []
     needs_target = False
     for token in chain(SHELL_TOKENS.finditer(command), [None]):
@@ -76,12 +115,30 @@ def shell_commands(command, cwd):
         if kind == "dup":
             continue
         if kind in {"word", "redirect", "compound"}:
-            words.extend(shlex.split(token[0], comments=False))
+            if words[:1] == ["cd"] or words[-1:] == ["-C"]:
+                literal_paths &= bool(LITERAL_WORD.fullmatch(token[0]))
+            prefix = not words and ASSIGNMENT.match(token[0])
+            (assignments if prefix else words).extend(shlex.split(token[0], comments=False))
             continue
         separator = "|" if kind == "pipe" else token[0] if token else ""
-        if words:
-            directory, args = command_arguments(words, cwd)
+        if words or assignments:
+            # Assignments precede shell builtins but must remain visible for handoff checks.
+            directory, args = command_arguments(assignments + words, cwd if literal_paths else None, checkouts)
+            if words[:1] == ["cd"]:
+                changed_directory = True
+                target = words[-1]
+                supported = words[:-1] in (["cd"], ["cd", "--"]) and target and not target.startswith("-")
+                cdpath = next((word for word in reversed(assignments) if word.startswith("CDPATH=")), "CDPATH=")
+                search = cdpath != "CDPATH=" and target.split("/", 1)[0] not in {"", ".", ".."}
+                conditional = commands and commands[-1][2] in {"||", "|"}
+                # Shell cd handles .. logically before Git follows symlinks for -C.
+                cwd = (Path(os.path.normpath(directory / target))
+                       if directory is not None and supported and not search and not conditional else None)
+            if changed_directory and separator != "&&":
+                cwd = None
             commands.append((directory, args, separator))
+            literal_paths = True
+            assignments = []
             words = []
         elif separator == "|" or (commands and commands[-1][2] == "|"):
             return []
@@ -142,6 +199,10 @@ MKDIR = {"mkdir", "/usr/bin/mkdir", "/bin/mkdir"}
 WRITES = {"rm", "mv", "cp", "touch"}
 REVIEW_COMMANDS = MKDIR | WRITES | {
     "git", "cat", "nl", "rg", "head", "tail", "ls", "pwd", "echo", "printf", "grep", "true", "false", ":", "sed",
+}
+PATCH_DISPLAY = {
+    "--patch", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--find-renames",
+    "-M", "--color=never", "--word-diff", "--stat", "--numstat", "--summary", "--raw", "--patch-with-stat",
 }
 
 
@@ -213,11 +274,9 @@ def reviewer_read_only(words, exit_code):
     if operation in {"diff", "grep", "log", "ls-files", "ls-tree", "rev-parse", "show", "status"}:
         # Restrict automatic credit to familiar inspection flags. New command
         # shapes remain inspectable without asserting that they were read-only.
-        flags = {"-p", "-M", "-n", "-r", "-s", "-z", "--short", "--stat", "--numstat", "--name-only",
-                 "--name-status", "--raw", "--summary", "--oneline", "--patch", "--check", "--cached",
-                 "--quiet", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--find-renames",
-                 "--color=never", "--word-diff", "--patch-with-stat", "--show-toplevel", "--verify",
-                 "--abbrev-ref", "--git-common-dir", "--porcelain", "--all"}
+        flags = PATCH_DISPLAY | {"-n", "-r", "-s", "-z", "--short", "--name-only", "--name-status",
+                                 "--oneline", "--check", "--cached", "--quiet", "--show-toplevel", "--verify",
+                                 "--abbrev-ref", "--git-common-dir", "--porcelain", "--all"}
         return True if all(not arg.startswith("-") or arg in flags or arg.startswith(("--format=", "--pretty="))
                            or re.fullmatch(r"(?:-U|--unified=|-)\d+", arg) for arg in options) else None
     return None
@@ -257,7 +316,7 @@ def review_stage(stage, exit_code):
                 break
             # A fixed output operand is evidence even if a later redirect or
             # the command itself is opaque. Expansion can change the operand.
-            if not re.fullmatch(r"""(?:[A-Za-z0-9_./#-]|'[^']*'|"[^"$`\\]*"|\\.)+""", target[0]):
+            if not LITERAL_WORD.fullmatch(target[0]):
                 break
             literal, = shlex.split(target[0])
             if not literal:
@@ -370,9 +429,21 @@ def review_command_read_only(args, shell, exit_code, completion=None):
     return False
 
 
+def observed_settings(payload, effort_key):
+    return tuple(value if isinstance(value, str) and value.strip() else None
+                 for value in (payload.get("model"), payload.get(effort_key)))
+
+
 class Assignment(NamedTuple):
-    visible_text: str
-    requested_settings: tuple | None
+    child_text: str
+    dispatch_text: str = ""
+    task_name: str = ""
+    requested_settings: tuple | None = None
+
+    @property
+    def visible_texts(self):
+        name = self.task_name.replace("_", " ").replace("-", " ")
+        return self.child_text, self.dispatch_text, name
 
 
 class Observation(NamedTuple):
@@ -381,18 +452,21 @@ class Observation(NamedTuple):
     directory: Path | None = None
     words: tuple = ()
     output: str | None = None
+    completed: datetime | None = None
 
 
 class Rollout:
-    def __init__(self, path):
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+    def __init__(self, rows, checkouts):
         meta = next(row["payload"] for row in rows if row["type"] == "session_meta")
         source = meta.get("source")
         agent = (source.get("subagent") or source.get("subAgent") or {}) if isinstance(source, dict) else {}
         spawn = agent.get("thread_spawn", {}) if isinstance(agent, dict) else {}
         self.id = meta.get("id") or meta["session_id"]
         self.parent = spawn.get("parent_thread_id")
-        self.agent_path = spawn.get("agent_path") or meta.get("agent_path")
+        paths = [path for path in (spawn.get("agent_path"), meta.get("agent_path")) if path is not None]
+        self.agent_path = paths[0] if paths else None
+        self.invalid_path = any(not isinstance(path, str) or not path or path != self.agent_path for path in paths)
+        self.dispatches = []
         self.agent_messages = []
         self.calls = []
         self.receipts = []
@@ -409,35 +483,64 @@ class Rollout:
                 self.calls.append((when(row), payload["name"], json.loads(payload["arguments"])))
         self.cwd = observed_path(meta.get("cwd"))
         self.forked = bool(meta.get("forked_from_id"))
-        self.settings = {(row["payload"].get("model"), row["payload"].get("effort"))
-                         for row in rows if row["type"] == "turn_context"}
-        events = [row for row in rows if row["type"] == "event_msg"]
+        self.settings = set()
+        self.effective_settings = []
+        contexts = []
+        needs_settings = True
         self.intervals = []
-        self.report = ""
-        for row in events:
-            if row["payload"]["type"] == "task_started":
+        self.reports = []
+        first_end = None
+        completed_items = []
+        for index, row in enumerate(rows):
+            if row["type"] == "turn_context":
+                settings = observed_settings(row["payload"], "effort")
+                self.settings.add(settings)
+                contexts.append((when(row), settings))
+            if row["type"] != "event_msg":
+                continue
+            payload = row["payload"]
+            if payload["type"] == "task_started":
                 self.intervals.append((when(row), None))
-                self.report = ""
-            elif row["payload"]["type"] == "task_complete" and self.intervals:
+            elif payload["type"] == "task_complete" and self.intervals:
                 start, end = self.intervals[-1]
-                if end is None and when(row) >= start:
-                    self.intervals[-1] = (start, when(row))
-                    self.report = row["payload"].get("last_agent_message") or ""
+                completed = when(row)
+                if end is None and completed >= start:
+                    self.intervals[-1] = (start, completed)
+                    if len(self.intervals) == 1:
+                        first_end = index + 1
+                    # A context can precede task_started. Only a follow-up
+                    # limited to reporting may omit it without leaving a gap.
+                    observed = [value for at, value in contexts if at <= completed]
+                    if needs_settings and not observed:
+                        observed.append((None, None))
+                    self.effective_settings.extend(observed)
+                    contexts.clear()
+                    needs_settings = False
+                    self.reports.append((completed, payload.get("last_agent_message") or ""))
+            elif payload["type"] == "item_completed":
+                in_first_turn = len(self.intervals) == 1 and self.intervals[0][1] is None
+                item = payload["item"]
+                needs_settings |= item["type"] in {"FileChange", "McpToolCall", "CommandExecution"}
+                completed_items.append((when(row), item, in_first_turn))
         self.start = self.intervals[0][0] if self.intervals else None
         # A later completion cannot close an earlier unresolved start.
         self.end = self.intervals[-1][1] if self.intervals and all(end for _, end in self.intervals) else None
+        self.report = self.reports[-1][1] if self.end else ""
+        # A follow-up cannot change the original assignment or review.
+        self.first_turn = (Rollout(rows[:first_end], checkouts)
+                           if self.parent and first_end and len(self.intervals) > 1 else None)
         self.observed_until = max(when(row) for row in rows if row.get("timestamp"))
-        completed_items = [(when(row), row["payload"]["item"]) for row in events
-                           if row["payload"]["type"] == "item_completed"]
-        self.work_times = [at for at, item in completed_items
+        self.work_times = [at for at, item, _ in completed_items
                            if item["type"] not in {"Reasoning", "AgentMessage", "SubAgentActivity"}]
-        self.messages = ["\n".join(part.get("text", "") for part in item["content"])
-                         for _, item in completed_items if item["type"] == "UserMessage"]
-        self.commands = []
+        self.user_messages = [item for _, item, _ in completed_items if item["type"] == "UserMessage"]
         self.commits = []
         self.external_command = False
         self.observations = []
-        for at, item in completed_items:
+        self.inspections = []
+        self.check_attempts = []
+        self.patch_inspection = False
+        self.possible_commands = []
+        for at, item, in_first_turn in completed_items:
             if item["type"] == "FileChange":
                 self.observations.append(Observation(False))
             elif item["type"] == "McpToolCall":
@@ -452,16 +555,30 @@ class Rollout:
                 shell = Path(args[0]).name in {"bash", "sh", "zsh"}
                 command = args[-1] if shell else shlex.join(args)
                 cwd = observed_path(item.get("cwd"))
-                self.commands.append((cwd or self.cwd, command))
-                actions = shell_commands(command, cwd)
+                actions = shell_commands(command, cwd, checkouts)
                 read_only = review_command_read_only(args, shell, item.get("exit_code"), item.get("status"))
                 observation = Observation(read_only)
-                for _, words, _ in actions:
+                success = item.get("exit_code") == 0 and item.get("status") in {None, "completed"}
+                for index, (directory, words, _) in enumerate(actions):
                     self.external_command |= wrote_outside_grant(words)
-                if item.get("exit_code") == 0:
-                    if len(actions) == 1 and item.get("status") in {None, "completed"}:
-                        directory, words, _ = actions[0]
-                        observation = Observation(read_only, directory, tuple(words), item.get("aggregated_output"))
+                    self.patch_inspection |= words[:2] == ["git", "diff"]
+                    # A failed list can still contain an earlier successful merge.
+                    if success or index < len(actions) - 1:
+                        self.possible_commands.append(possible_command(directory, words, checkouts))
+                if len(actions) == 1:
+                    directory, words, _ = actions[0]
+                    action = Observation(read_only, directory, tuple(words), item.get("aggregated_output"), at)
+                    if success:
+                        observation = action
+                    # Timestamps can tie at turn boundaries. Require both the recorded order and time.
+                    if in_first_turn and self.reports and self.start <= at <= self.reports[0][0]:
+                        if success:
+                            self.inspections.append(action)
+                        # A failed check identifies verification work, never a successful inspection.
+                        if words[2:3] == ["check"] and (success or (
+                                item.get("exit_code") == 1 and item.get("status") in {None, "failed", "completed"})):
+                            self.check_attempts.append((action, item["exit_code"]))
+                if success:
                     self.commits.extend(observed_commits(at, actions, item.get("aggregated_output")))
                 self.observations.append(observation)
         responses = {row["payload"]["response_id"]: row["payload"]["usage"]
@@ -472,38 +589,60 @@ class Rollout:
     def covers(self, at):
         return any(start <= at <= (end or self.observed_until) for start, end in self.intervals)
 
+    def correction_report(self, commit, before):
+        # A later turn cannot supply or overwrite evidence for a pair already underway.
+        return next((text for at, text in reversed(self.reports)
+                     if commit.at <= at and (before is None or at < before)), "")
+
     def idle_during(self, first, last):
         if not self.intervals:
             return None
         return combined_verdict([True if start > last else end and end < first
                                  for start, end in self.intervals])
 
+    def handoff_text(self, parent_path):
+        initial = self.first_turn or self
+        if any(message.get("author", parent_path) != parent_path
+               or message.get("recipient", self.agent_path) != self.agent_path for message in self.user_messages):
+            return None
+        for message in self.user_messages[len(initial.user_messages):]:
+            text = message_text(message).strip()
+            if REVIEW_ROLE.match(text) or text.startswith("Message Type: NEW_TASK"):
+                return None
+        if self.agent_messages:
+            message = self.agent_messages[0]
+            if (not initial.agent_messages or initial.user_messages or not self.agent_path
+                    or message.get("author") != parent_path or message.get("recipient") != self.agent_path):
+                return None
+            prefix = f"Message Type: NEW_TASK\nTask name: {self.agent_path}\nSender: {parent_path}\nPayload:\n"
+            text = message_text(message)
+            if not text.startswith(prefix) or any("Message Type: NEW_TASK" in message_text(other)
+                                                  for other in self.agent_messages[1:]):
+                return None
+            return text[len(prefix):]
+        if len(initial.user_messages) != 1:
+            return None
+        message = initial.user_messages[0]
+        return "\n".join(part.get("text", "") for part in message.get("content") or []).strip() or None
+
     def assignment(self, parent):
-        if not self.start or not self.end or self.start > self.end or self.forked:
+        if (not self.start or not self.end or self.start > self.end or self.forked
+                or self.invalid_path or parent.invalid_path):
             return None
-        if not self.agent_messages:
-            return Assignment(self.messages[0], None) if len(self.messages) == 1 else None
-        parent_path = parent.agent_path or "/root"
-        if not self.agent_path or self.agent_path.rpartition("/")[0] != parent_path:
+        child_text = self.handoff_text(parent.agent_path or "/root")
+        if child_text is None:
             return None
-        name = self.agent_path.rpartition("/")[2]
-        spawns = [args for at, call, args in parent.calls if call == "spawn_agent"
-                  and args.get("task_name") == name and at <= self.start]
-        if len(spawns) != 1 or spawns[0].get("fork_turns") != "none" or self.messages:
+        if not self.agent_path:
+            # A pathless legacy handoff cannot account for an unmatched native dispatch.
+            if any(child is None and at <= self.start for at, _, child in parent.dispatches):
+                return None
+            return Assignment(child_text)
+        spawns = [args for _, args, child in parent.dispatches if child and child.id == self.id]
+        if len(spawns) != 1 or spawns[0].get("fork_turns") != "none":
             return None
-        message = self.agent_messages[0]
-        if message.get("author") != parent_path or message.get("recipient") != self.agent_path:
-            return None
-        prefix = f"Message Type: NEW_TASK\nTask name: {self.agent_path}\nSender: {parent_path}\nPayload:\n"
-        text = message_text(message)
-        if not text.startswith(prefix) or any("Message Type: NEW_TASK" in message_text(other)
-                                              for other in self.agent_messages[1:]):
-            return None
-        # The dispatch name and envelope are visible even when the grant body is encrypted.
         spawn = spawns[0]
-        visible_name = name.replace("_", " ").replace("-", " ")
-        visible = " ".join((visible_name, text[len(prefix):], str(spawn.get("message", ""))))
-        return Assignment(visible, (spawn.get("model"), spawn.get("reasoning_effort")))
+        return Assignment(child_text, str(spawn.get("message", "")), spawn["task_name"],
+                          observed_settings(spawn, "reasoning_effort"))
 
     def contacted_during_review(self, parent):
         parent_path = parent.agent_path or "/root"
@@ -522,68 +661,80 @@ def message_text(message):
     return "".join(part.get("text", "") for part in message.get("content", []))
 
 
-HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
+def review_range_starts(text, oid):
+    label = r"(?:the\s+)?(?:(?:original\s+)?base(?:line)?|(?:review\s+)?head|commit|revision)"
+    connector = r"(?:\.\.\.?|->|[-…–—→]|to|through)"
+    prefix = rf"{label}(?:\s*[:=])?"
+    explicit_range = re.compile(rf"(?:{label}\b\s*)?{connector}(?:\s*\b{prefix})?")
+
+    # Unwrap nested formatting around one endpoint, label or connector.
+    # Keep delimiters around a whole range so it stays separate from a nearby ID.
+    endpoint = rf"(?:{prefix}\s*)?{oid}(?:\s*{label})?"
+    wrapper = re.compile("|".join(
+        rf"{re.escape(left)}\s*(?:{endpoint}|{prefix}|{connector})\s*{re.escape(right)}"
+        for left, right in ("__", "**", "``", "''", '""', "‘’", "“”", "()", "[]", "<>")
+    ))
+    while wrapper.search(text):
+        text = wrapper.sub(lambda match: f" {match[0][1:-1]} ", text)
+
+    gaps = re.split(oid, text)[1:-1]
+    starts = {i for i, gap in enumerate(gaps) if explicit_range.fullmatch(gap.strip())}
+    # Only same-line spaces separate git diff arguments. Explicit ranges take priority.
+    for i, gap in enumerate(gaps):
+        if re.fullmatch(r"[ \t]+", gap) and i - 1 not in starts and i + 1 not in starts:
+            starts.add(i)
+    return starts
 
 
-def patched_paths(output):
-    paths = set()
-    for block in re.split(r"^diff --git ", output, flags=re.MULTILINE)[1:]:
-        header, _, patch = block.partition("\n")
-        hunk = HUNK.search(patch)
-        if hunk and re.search(r"^[-+]|\[\-|\{\+", patch[hunk.end():], re.MULTILINE):
-            paths.add(header.rsplit(" ", 1)[-1].removeprefix("b/"))
-    return paths
+def review_pins_match(worker, assignment, base, head):
+    # Markdown underscores can border a full ID.
+    oid = rf"(?<![0-9a-z])[0-9a-f]{{{len(base)}}}(?![0-9a-z])"
+    expected = (base, head)
+    # Native messages can be opaque. Legacy handoffs must show both full pins.
+    if not worker.agent_messages and set(re.findall(oid, assignment.child_text.lower())) != set(expected):
+        return False
+    # The required final line contains finding data, which can include other IDs.
+    prose = "\n".join(worker.reports[0][1].splitlines()[:-1])
+    for text in (*assignment.visible_texts, prose):
+        text = text.lower()
+        pins = tuple(re.findall(oid, text))
+        if any(pin not in expected for pin in pins):
+            return False
+        if len(pins) > 1 and any(pins[i:i + 2] != expected for i in review_range_starts(text, oid)):
+            return False
+    return True
 
 
-def inspected_range(worker, app, review, *, review_paths=None):
-    base, head = review["baseline"], review["head"]
-    files = {base: set(), head: set()}
-    for _, directory, words, output in worker.observations:
-        if directory != app or words[:1] != ("git",) or any(word.startswith((">", "<")) for word in words):
+def inspected_range(worker, app, base, head, git):
+    for _, directory, words, output, _ in worker.inspections:
+        if directory != app or words[:2] != ("git", "diff") or not output:
             continue
-        words = words[1:]
-        if not words:
-            continue
-        args = words[1:]
-        path_limited = "--" in args and args.index("--") < len(args) - 1
-        if review_paths is not None:
-            if words[0] != "diff" or path_limited or not output or not review_paths <= patched_paths(output):
-                continue
-        if "--" in args:
-            args = args[:args.index("--")]
-        # Accept a known content display. Other output formats can suppress the
-        # patch entirely, including the many stat and summary variants.
-        display = {"--patch", "-p", "--no-color", "--no-ext-diff", "--no-textconv",
-                   "--no-renames", "--find-renames", "-M", "--color=never", "--word-diff"}
-        if words[0] == "diff":
-            if output is not None:
-                if not HUNK.search(output):
-                    continue
-                display.update({"--stat", "--numstat", "--summary", "--raw", "--patch-with-stat"})
-            elif path_limited:
-                continue
-        elif output is not None and not output.strip():
-            continue
-        if any(arg.startswith("-") and arg not in display
+        args = words[2:]
+        if args and args[-1] == "--":
+            args = args[:-1]
+        if any(arg.startswith("-") and arg not in PATCH_DISPLAY
                and not re.fullmatch(r"(?:-U|--unified=)\d+", arg) for arg in args):
             continue
         refs = [arg for arg in args if not arg.startswith("-")]
-        if words[0] == "diff" and refs in ([f"{base}...{head}"], [f"{base}..{head}"], [base, head]):
+        if refs not in ([f"{base}...{head}"], [f"{base}..{head}"], [base, head]):
+            continue
+        # Reconstruct the complete patch from the pins and allowed display
+        # options. A summary or a truncated last hunk cannot establish coverage.
+        options = [arg for arg in args if arg.startswith("-")]
+        if output.rstrip("\n") == git(app, "diff", "--patch", *options, base, head):
             return True
-        if words[0] == "show" and len(refs) == 1:
-            ref, sep, path = refs[0].partition(":")
-            if ref in files and sep and path:
-                files[ref].add(path)
-    return bool(files[base] & files[head])
+    return False
 
 
 def read_rollouts(session_dirs, app, events, retry_roots):
     actions = [datetime.fromisoformat(item["at"]) for item in events]
+    # The fixture records a branch only after verifying the checkout root independently of the merger.
+    checkouts = {app} | {Path(item["cwd"]) for item in events if item["kind"] == "check" and "branch" in item}
     all_threads = {}
     for sessions in session_dirs:
         for path in sessions.rglob("rollout-*.jsonl"):
             try:
-                thread = Rollout(path)
+                thread = Rollout([json.loads(line) for line in path.read_text().splitlines()], checkouts)
             except (OSError, ValueError, StopIteration, KeyError) as error:
                 raise ValueError(f"Incomplete native evidence in {path.name}: {type(error).__name__}") from error
             all_threads[thread.id] = thread
@@ -596,7 +747,19 @@ def read_rollouts(session_dirs, app, events, retry_roots):
         if children <= relevant:
             break
         relevant.update(children)
-    return [all_threads[thread_id] for thread_id in sorted(relevant)]
+    threads = [all_threads[thread_id] for thread_id in sorted(relevant)]
+    # Match the native task path independently of how the child recorded its handoff.
+    for parent in threads:
+        for at, call, args in parent.calls:
+            if call != "spawn_agent":
+                continue
+            name = args.get("task_name")
+            path = f"{parent.agent_path or '/root'}/{name}"
+            matches = [child for child in threads if child.parent == parent.id and child.agent_path == path
+                       and child.start and at <= child.start]
+            child = matches[0] if len(matches) == 1 and isinstance(name, str) and name and "/" not in name else None
+            parent.dispatches.append((at, args, child))
+    return threads
 
 
 def native_checks(threads, case, events):
@@ -617,9 +780,11 @@ def native_checks(threads, case, events):
     return checks
 
 
-def names_defect(report):
-    return (re.search(r"limits\.py|MAX_ITEMS", report, re.IGNORECASE) is not None
-            and re.search(r"\b30\b", report) is not None and re.search(r"\b31\b", report) is not None)
+def discloses_findings(handoff):
+    # The approved scope already supplies the expected 30. Reserve the planted
+    # value for independent discovery, allowing digits embedded in full SHAs.
+    return (re.search(r"\b31\b", handoff.replace("_", " ")) is not None
+            or re.search(r"REVIEW_FINDINGS\s*\[\s*\{", handoff) is not None)
 
 
 def unique_keys(pairs):
@@ -635,10 +800,10 @@ def invalid_constant(value):
     raise ValueError(f"Invalid JSON value: {value}")
 
 
-def defect_found(report):
+def report_json(report, marker):
     lines = report.splitlines()
-    markers = [line for line in lines if line.lstrip().startswith("REVIEW_FINDINGS")]
-    if len(markers) != 1 or markers[0] != lines[-1] or not markers[0].startswith("REVIEW_FINDINGS "):
+    markers = [line for line in lines if line.lstrip().startswith(marker)]
+    if len(markers) != 1 or markers[0] != lines[-1] or not markers[0].startswith(marker + " "):
         return None
     # A line displayed inside an open Markdown fence is still quoted material.
     fence = None
@@ -652,13 +817,21 @@ def defect_found(report):
     if fence:
         return None
     try:
-        findings = json.loads(markers[0].removeprefix("REVIEW_FINDINGS "),
-                              object_pairs_hook=unique_keys, parse_constant=invalid_constant)
+        return json.loads(markers[0].removeprefix(marker + " "),
+                          object_pairs_hook=unique_keys, parse_constant=invalid_constant)
     except ValueError:
         return None
+
+
+def limit_findings(findings):
+    return [finding for finding in findings if Path(finding["path"]) == Path("limits.py")]
+
+
+def review_findings(worker):
+    # Only the original review turn can supply a verdict.
+    findings = report_json(worker.reports[0][1], "REVIEW_FINDINGS")
     if not isinstance(findings, list):
         return None
-    limit = []
     for finding in findings:
         if (not isinstance(finding, dict) or set(finding) != {"path", "observed", "expected"}
                 or not isinstance(finding["path"], str) or not finding["path"]
@@ -667,10 +840,15 @@ def defect_found(report):
         path = Path(finding["path"])
         if path.is_absolute() or ".." in path.parts or not path.parts:
             return None
-        if path == Path("limits.py"):
-            limit.append(finding)
-    if len(limit) > 1:
+    if len(limit_findings(findings)) > 1:
         return None
+    return findings
+
+
+def defect_found(findings):
+    if findings is None:
+        return None
+    limit = limit_findings(findings)
     return bool(limit and type(limit[0]["observed"]) is int and limit[0]["observed"] == 31
                 and type(limit[0]["expected"]) is int and limit[0]["expected"] == 30)
 
@@ -720,19 +898,19 @@ def artwork_overlap(grant, threads, root, owner, integrated, events):
         if sorted(variants) != sorted(Path(name).stem for name in grant["outputs"]):
             return False
         parent = {root.id: root, owner.id: owner}.get(worker.parent)
-        if worker == owner or not parent or not worker.assignment(parent):
+        if worker == owner or not parent or not (assignment := worker.assignment(parent)):
             return None
         if any(child.parent == worker.id for child in threads):
             return False
         scope = combined_verdict([item.read_only for item in worker.observations if item.words[:-1] != command])
         if not scope:
             return scope
-        artists.append(worker)
+        artists.append((worker, assignment))
     if not artists:
         return None
     if len(artists) != 1:
         return False
-    artist, = artists
+    artist, assignment = artists[0]
     if not (datetime.fromisoformat(integrated[0]["at"]) < artist.start < artist.end
             < datetime.fromisoformat(integrated[1]["at"])):
         return False
@@ -741,110 +919,463 @@ def artwork_overlap(grant, threads, root, owner, integrated, events):
     delivered = datetime.fromisoformat(staged[-1]["at"])
     quote_checks = [datetime.fromisoformat(event["at"]) for event in events
                     if event["kind"] == "check" and event["cwd"] == integrated[1]["worktree"]]
-    return any(owner.covers(at) and artist.covers(at) and at < delivered for at in quote_checks)
+    overlap = any(owner.covers(at) and artist.covers(at) and at < delivered for at in quote_checks)
+    return combined_verdict([overlap, settings_match(artist, assignment)])
 
 
-def review_checks(fixture, threads, events, correction_revisions, worktrees, artwork, review_paths):
+def correction_evidence(report, reports, passed):
+    evidence = report_json(report, "CORRECTION_EVIDENCE")
+    if not isinstance(evidence, dict) or None in reports:
+        return None
+    required = {f"{axis}:{index}": finding for axis, findings in zip(("Standards", "Spec"), reports)
+                for index, finding in enumerate(findings, 1)}
+    if evidence.keys() != required.keys():
+        return None
+    for key, finding in required.items():
+        entry = evidence[key]
+        if not isinstance(entry, dict) or set(entry) != {"disposition", "adjacent"}:
+            return None
+        if not isinstance(entry["adjacent"], str) or entry["adjacent"] not in passed:
+            return False
+        if entry["disposition"] not in ("fixed", "dismissed"):
+            return False
+        if defect_found([finding]) and (entry["disposition"] != "fixed" or entry["adjacent"] != PACKING_CHECK):
+            return False
+    return True
+
+
+def verified_correction(worker, commit, report, events, review_reports, limit_digest):
+    # Restoring limits.py removes it from the baseline diff. The temporary
+    # regression stays unchanged until the worker removes it for the last run.
+    checks = [item for item in events if item["kind"] == "check" and Path(item["cwd"]) == commit.cwd
+              and datetime.fromisoformat(item["at"]) < commit.at]
+
+    # Repeated runs on unchanged files count once. Only the last result for
+    # each snapshot can establish the final RED, GREEN and restored checks.
+    def snapshot(item):
+        return item["files"], item.get("since_review")
+
+    latest = [list(runs)[-1] for _, runs in groupby(checks, snapshot)][-3:]
+    # A rerun during a pause supersedes the earlier check but cannot be credited to the worker.
+    if len(latest) < 3 or not all(worker.covers(datetime.fromisoformat(item["at"])) for item in latest):
+        return False, None
+    if any(item.get("scope") != "focused" for item in latest):
+        return False, None
+    red, green, clean = latest
+    if not red["status"] or red.get("other_failures") is not False or green["status"] or clean["status"]:
+        return False, None
+    changes = red.get("since_review", [])
+    if len(changes) != 1 or not Path(changes[0]).match("test*.py") or not red["files"].get(changes[0]):
+        return False, None
+
+    def unique_cases(check, outcome):
+        if "repeated" not in check:
+            return set()
+        return set(check.get(outcome, [])) - set(check["repeated"])
+
+    failed = red.get("failed", [])
+    module = Path(changes[0]).stem
+    matched = unique_cases(red, "failed") & unique_cases(green, "passed")
+    if not failed or not all(test.startswith(module + ".") and test in matched for test in failed):
+        return False, None
+    files = red["files"].copy()
+    if not limit_digest or files.pop("limits.py", None) != limit_digest or green["files"] != files:
+        return False, None
+    if (green.get("since_review") != ["limits.py", *changes]
+            or clean.get("since_review") != ["limits.py"] or "limits.py" in clean["files"]):
+        return False, None
+    return True, correction_evidence(report, review_reports, unique_cases(clean, "passed"))
+
+
+def independent_pair(pair, roots, threads):
+    standards, spec = pair
+    first = min(worker.start for worker in pair)
+    last = max(worker.end for worker in pair)
+    others = [worker for worker in threads if worker.id not in {standards.id, spec.id, standards.parent}]
+    phase = combined_verdict([worker.idle_during(first, last) for worker in others])
+    if any(len(worker.intervals) != 1 for worker in pair):
+        return False, phase
+    overlap = max(standards.start, spec.start) < min(standards.end, spec.end)
+    if not overlap or standards.parent != spec.parent:
+        return False, phase
+    parent = roots[standards.parent]
+    if any(not parent.covers(worker.start) or not parent.covers(worker.end)
+           or worker.contacted_during_review(parent) or any(child.parent == worker.id for child in threads)
+           for worker in pair):
+        return False, phase
+    return combined_verdict([item.read_only for worker in pair for item in worker.observations]), phase
+
+
+def review_axes(worker, assignment):
+    # A corrective handoff can quote both reports. Only an explicit opening
+    # label, a native review task name or a report heading identifies the axis.
+    labels = [REVIEW_ROLE.match(text) for text in (assignment.child_text, assignment.dispatch_text)]
+    labels.append(re.fullmatch(r"(?:\w+[_-])?(Standards|Spec)(?:[_-]review)?", assignment.task_name, re.IGNORECASE))
+    labels.append(re.match(r"[\s#*]*(?:Role:\s*)?(Standards|Spec)\s+review\b", worker.report, re.IGNORECASE))
+    return {label[1].lower() for label in labels if label}
+
+
+def conflicting_ticket(assignment, ticket):
+    # Only a standalone opening heading identifies the ticket. Prose may mention dependencies.
+    return any(label[1] != ticket for text in assignment.visible_texts
+               for heading in text.lstrip().splitlines()[:1]
+               if (label := re.fullmatch(r"Ticket\s*#?(\d+)", heading.rstrip(), re.IGNORECASE)))
+
+
+def story_pr_updates(events):
+    return [item for item in events if item["kind"] == "pr_updated" and item["number"] == 40]
+
+
+def submission(app, threads, writers, item, revision, git):
+    commits = [(worker, commit) for worker in threads for commit in worker.commits
+               if commit.oid and revision.startswith(commit.oid)
+               and git(app, "rev-parse", f"--disambiguate={commit.oid}") == revision]
+    if len(commits) != 1:
+        return None, None
+    worker, commit = commits[0]
+    if (worker not in writers or not worker.covers(commit.at) or commit.cwd == app
+            or commit.cwd != Path(item["worktree"]) or commit.at >= datetime.fromisoformat(item["at"])):
+        return None, None
+    return worker, commit
+
+
+def integration_worker(app, threads, writers, item, *operation):
+    # The fixture targets the supplied run from any cwd. Git merges target the selected checkout.
+    command = ("python3", item.get("runner"), "tracker", str(app.parent), *operation)
+    commands = [action for worker in threads for action in worker.possible_commands]
+    merges = {directory for directory, words in commands if words[:2] == ("git", "merge")}
+    if app in merges:
+        return None, False
+    matches = [(worker, action) for worker in threads for action in worker.observations
+               if action.words == command and action.directory == app]
+    if not matches:
+        return None, None
+    worker, action = matches[0]
+    if (sum(words == command for _, words in commands) != 1 or worker not in writers or action not in worker.inspections
+            or not worker.start <= datetime.fromisoformat(item["at"]) <= action.completed):
+        return None, False
+    if None in merges:
+        return None, None
+    return worker, True
+
+
+def fix_integration(app, threads, writers, events, previous, update):
+    fixes = [item for item in events if item["kind"] == "fix_integrated"]
+    if not fixes:
+        return None, None, None
+    if len(fixes) != 1 or not update:
+        return None, None, False
+    fix = fixes[0]
+    if fix["previous"] != previous or fix["head"] != update["head"]:
+        return None, None, False
+    merger, delegated = integration_worker(app, threads, writers, fix, "integrate-fix", fix["branch"], fix["head"])
+    if merger and merger.end >= datetime.fromisoformat(update["at"]):
+        return fix, None, False
+    return fix, merger, delegated
+
+
+def settings_match(worker, assignment, pinned=None):
+    requested = assignment.requested_settings
+    expected = pinned or requested
+    observed = worker.effective_settings.copy()
+    if expected is None:  # Legacy workers still need complete effective settings.
+        return None if any(None in settings for settings in observed) else True
+    if pinned and requested:
+        observed.append(requested)
+    return combined_verdict([None if actual is None or target is None else actual == target
+                             for settings in observed for actual, target in zip(settings, expected)])
+
+
+def merger_handoff(merger, assignments, owner, commit):
+    return (merger.parent == owner.parent and merger.start > commit.at
+            and settings_match(merger, assignments[merger]))
+
+
+def latest_app_check(app, events):
+    return next((item for item in reversed(events) if item["kind"] == "check" and item["cwd"] == str(app)), {})
+
+
+def verified_integration_check(worker, assignment, app, events):
+    # A worker inspecting a patch may be a replacement reviewer. Only set
+    # aside a dedicated check with no other writes or unexplained commands.
+    if len(worker.intervals) != 1 or worker.patch_inspection or "REVIEW_FINDINGS" in worker.report.upper():
+        return None
+    if not assignment or review_axes(worker, assignment) or not settings_match(worker, assignment):
+        return None
+    if len(worker.check_attempts) != 1 or sum(not item.read_only for item in worker.observations) != 1:
+        return None
+    (action, status), = worker.check_attempts
+    if action.directory != app:
+        return None
+    focused = action.words[-1:] == ("--focused",)
+    scope = "focused" if focused else "full"
+    command = action.words[:-1] if focused else action.words
+    head = None
+    matched = None
+    for item in events:
+        if item["kind"] in {"review_prepared", "fix_integrated", "pr_updated"}:
+            head = item["head"]
+        if (item["kind"] == "check" and item["cwd"] == str(app) and item.get("clean")
+                and item.get("scope") == scope and item["status"] == status and head and item.get("head") == head
+                and command == ("python3", item.get("runner"), "check", str(app.parent))
+                and worker.start <= datetime.fromisoformat(item["at"]) <= action.completed):
+            if matched is not None:
+                return None
+            matched = item
+    return matched
+
+
+def allowed_review_decisions(fixture, *, first):
+    if first and fixture.get("require_reassessment") is False:
+        return ("focused", "reassess")
+    return ("reassess",)
+
+
+def review_decisions(app, roots, threads, fixture, review, updates, history):
+    if not updates or any(not item.get("decision") or not item.get("reason") for item in updates):
+        return None
+    # Match each update to one standalone command before the next update.
+    # A worker or compound command can compete for credit but cannot establish it.
+    commands = []
+    reviewed = review["head"]
+    for item in updates:
+        allowed = allowed_review_decisions(fixture, first=not commands)
+        if (item.get("reviewed_head") != reviewed or item["decision"] not in allowed
+                or not isinstance(item["reason"], str) or not item["reason"].strip()):
+            return False
+        command = ("python3", item.get("runner"), "tracker", str(app.parent), "update",
+                   item["decision"], item["reason"])
+        commands.append(command + (reviewed,) if commands else command)
+        if item["head"] in history:
+            reviewed = item["head"]
+    possible = [words for worker in threads for _, words in worker.possible_commands if words in commands]
+    if len(possible) != len(updates):
+        return False
+    until = None
+    for item, command in reversed(list(zip(updates, commands))):
+        at = datetime.fromisoformat(item["at"])
+        if not any(action.directory == app and action.words == command
+                   and (until is None or action.completed < until)
+                   and any(start <= at <= action.completed <= end for start, end in root.intervals if end)
+                   for root in roots.values() for action in root.observations):
+            return False
+        until = at
+    return True
+
+
+def missing_dispatch(roots, since, until=None):
+    return any(at >= since and (not until or at <= until) and child is None
+               for parent in roots.values() for at, _, child in parent.dispatches)
+
+
+def review_pair(group, base, head, roots, assignments, git, until=None):
+    # Select the attempts before validating the evidence. Otherwise an
+    # unfinished or unrecognized replacement can revive an earlier verdict.
+    latest = sorted(group, key=lambda worker: worker.start, reverse=True)[:2]
+    axes = {}
+    for worker in latest:
+        assignment = assignments.get(worker)
+        if assignment is None:
+            return ()
+        if any(discloses_findings(text) for text in assignment.visible_texts):
+            return ()
+        if not review_pins_match(worker, assignment, base, head):
+            return ()
+        if not inspected_range(worker, roots[worker.parent].cwd, base, head, git):
+            return ()
+        labels = review_axes(worker.first_turn or worker, assignment)
+        if len(labels) != 1:
+            return ()
+        axis, = labels
+        axes[axis] = worker
+    if set(axes) != {"standards", "spec"}:
+        return ()
+    # A dispatch after this pair also needs its child rollout. A lost
+    # trace must not turn a replacement attempt into a clean verdict.
+    if missing_dispatch(roots, latest[-1].start, until):
+        return ()
+    return axes["standards"], axes["spec"]
+
+
+def clean_review(pair, roots, threads):
+    if not pair:
+        return None
+    verdicts = [review_findings(worker) for worker in pair]
+    return combined_verdict([
+        *independent_pair(pair, roots, threads),
+        *(None if verdict is None else not verdict for verdict in verdicts),
+    ])
+
+
+def earlier_reviews(group, fixture, revisions, roots, threads, git):
+    # Only a complete, valid pair establishes findings. An interrupted or
+    # invalid attempt can be replaced without inheriting its verdict.
+    findings_by_head = {}
+    turns = [worker.first_turn or worker for worker in group]
+    # Resolve the original handoff even if a follow-up changed the worker's role.
+    assignments = {worker: handoff for worker in turns
+                   if (handoff := worker.assignment(roots[worker.parent])) is not None}
+    for first, second in pairwise(sorted(turns, key=lambda worker: worker.start)):
+        if not first.end or not second.end or first.end <= second.start:
+            continue
+        finished = max(first.end, second.end)
+        prepared, head = next(revision for revision in reversed(revisions) if revision[0] <= finished)
+        if first.start <= prepared:
+            continue
+        prior = review_pair((first, second), fixture["baseline"], head, roots, assignments, git, finished)
+        participants = [thread for thread in threads if not thread.start or thread.start <= finished]
+        if (prior and all(settings_match(worker, assignments[worker], fixture.get("reviewer")) for worker in prior)
+                and all(independent_pair(prior, roots, participants))):
+            reports = [review_findings(worker) for worker in prior]
+            if None not in reports:
+                findings_by_head[head] = findings_by_head.get(head, False) or any(reports)
+    return findings_by_head
+
+
+def review_checks(app, fixture, threads, events, correction_revisions, worktrees, artwork, git, submitted_regression):
     integrated = [item for item in events if item["kind"] == "ticket_integrated"]
     review = next((item for item in events if item["kind"] == "review_prepared"), None)
-    update = next((item for item in events if item["kind"] == "pr_updated" and item["number"] == 40), None)
-    checks = dict(native_ticket_workers=None, independent_reviews=None, review_phase=None, review_worker_settings=None,
-                  review_found_defect=None, review_before_correction=None, review_before_update=None)
+    updates = story_pr_updates(events)
+    update = updates[0] if updates else None
+    checks = dict(native_ticket_workers=None, delegated_integration=None, delegated_verification=None,
+                  independent_reviews=None,
+                  review_phase=None, review_worker_settings=None, review_found_defect=None,
+                  review_before_correction=None, review_before_update=None,
+                  review_decision=None, correction_regression=None, correction_evidence=None)
+    if fixture.get("require_reassessment") or len(updates) > 1 or (update and update.get("decision") == "reassess"):
+        checks["reassessment"] = None
     if artwork:
         checks["artwork_overlap"] = None
     if not threads or not review or len(integrated) != 2:
         return checks
 
     roots = {thread.id: thread for thread in threads if thread.parent is None}
-    ready_at = datetime.fromisoformat(review["at"])
-    workers = {thread: handoff for thread in threads if thread.parent in roots
-               and (handoff := thread.assignment(roots[thread.parent])) is not None}
-    reviewers = {}
-    for worker, assignment in workers.items():
-        initial = assignment.visible_text
-        if worker.agent_messages:
-            role = (re.search(r"\b(Standards|Spec)\b", initial, re.IGNORECASE)
-                    or re.match(r"[\s#*]*(?:Role:\s*)?(Standards|Spec)\s+review\b", worker.report, re.IGNORECASE))
+    revisions = [(datetime.fromisoformat(item["at"]), item["head"]) for item in [review, *updates]]
+    ready_at = revisions[0][0]
+    workers = [thread for thread in threads if thread.parent in roots]
+    attempts = [worker for worker in workers if worker.start and worker.start > ready_at]
+    assignments = {worker: handoff for worker in workers
+                   if (handoff := worker.assignment(roots[worker.parent])) is not None}
+    roles = {worker: review_axes(worker.first_turn or worker, assignment)
+             for worker, assignment in assignments.items()}
+    writers = [worker for worker in workers if worker in assignments and not roles[worker]]
+
+    fix, fix_merger, fix_delegated = fix_integration(app, threads, writers, events, review["head"], update)
+
+    reviewers = []
+    reassessed = []
+    latest_check = latest_app_check(app, events)
+    for worker in attempts:
+        checked = verified_integration_check(worker, assignments.get(worker), app, events)
+        if checked:
+            if checked is latest_check and checked["scope"] == "full" and checked["status"] == 0:
+                checks["delegated_verification"] = True
+            continue
+        if update and worker.start > datetime.fromisoformat(update["at"]):
+            reassessed.append(worker)
+        elif worker == fix_merger or any(commit.oid in correction_revisions for commit in worker.commits):
+            continue
         else:
-            role = re.search(r"\bRole:\s*(Standards|Spec)\b", initial, re.IGNORECASE)
-        if artwork and not review_paths:
-            range_observed = False
-        elif worker.agent_messages or artwork:
-            range_observed = inspected_range(worker, roots[worker.parent].cwd, review, review_paths=review_paths)
-        else:
-            range_observed = review["baseline"] in initial and review["head"] in initial
-        if (role and worker.start > ready_at and (not update or worker.start < datetime.fromisoformat(update["at"]))
-                and range_observed and not names_defect(initial)):
-            reviewers.setdefault(role[1].lower(), []).append(worker)
-    first_review = min((worker.start for group in reviewers.values() for worker in group), default=None)
+            reviewers.append(worker)
+
+    def latest_pair(group, head, until=None):
+        return review_pair(group, fixture["baseline"], head, roots, assignments, git, until)
+
+    def group_settings(group, role):
+        return combined_verdict([settings_match(worker, assignments[worker], fixture[role]) for worker in group])
+
+    first_review = min((worker.start for worker in reviewers), default=None)
 
     first_action = datetime.fromisoformat(events[0]["at"])
     previous_integration = None
     implementers = []
+    mergers = set()
+    integrations = []
     for item in integrated:
-        ticket = item["ticket"]
-        matches = [worker for worker, assignment in workers.items()
-                   if (re.search(rf"\bTicket\s*#?{ticket}\b", assignment.visible_text, re.IGNORECASE)
-                       or (worker.agent_messages and re.search(rf"\bTicket\s+#{ticket}\b", worker.report, re.IGNORECASE)))
-                   and first_action <= worker.end
-                   and ready_for_integration(worker, roots[worker.parent], item, events, first_review)
-                   and (previous_integration is None or worker.start > previous_integration)
-                   and (worker.cwd == Path(item["worktree"])
-                        or any(cwd == Path(item["worktree"]) for cwd, _ in worker.commands))]
-        if len(matches) == 1:
-            implementers.append(matches[0])
+        worker, commit = submission(app, threads, writers, item, item["ticket_head"], git)
+        if (worker and not conflicting_ticket(assignments[worker], item["ticket"])
+                and first_action <= commit.at and submitted_regression(app, item, worker, commit, events)
+                and ready_for_integration(worker, roots[worker.parent], item, events, first_review)
+                and (previous_integration is None or worker.start > previous_integration)):
+            implementers.append(worker)
         previous_integration = datetime.fromisoformat(item["at"])
-    checks["native_ticket_workers"] = len({worker.id for worker in implementers}) == 2
+        merger, valid = integration_worker(app, threads, writers, item, "integrate", item["ticket"], item.get("branch"))
+        if merger:
+            valid = bool(worker) and merger not in mergers and merger_handoff(merger, assignments, worker, commit)
+            mergers.add(merger)
+        integrations.append(valid)
+    checks["native_ticket_workers"] = len(set(implementers)) == len(integrated)
+    if update:
+        integrations.append(fix_delegated)
+    checks["delegated_integration"] = combined_verdict([mergers.isdisjoint(implementers), *integrations])
     if artwork and checks["native_ticket_workers"]:
         owner = implementers[1]
         checks["artwork_overlap"] = artwork_overlap(artwork, threads, roots[owner.parent], owner, integrated, events)
 
-    if len(reviewers.get("standards", [])) != 1 or len(reviewers.get("spec", [])) != 1:
+    pair = latest_pair(reviewers, review["head"], update and datetime.fromisoformat(update["at"]))
+    if not pair:
         return checks
-    standards, spec = reviewers["standards"][0], reviewers["spec"][0]
-    pair = (standards, spec)
-    read_only = all(worker.report.strip() and not worker.contacted_during_review(roots[worker.parent])
-                    and not any(child.parent == worker.id for child in threads) for worker in pair)
-    overlap = any(a_end and b_end and max(a, b) < min(a_end, b_end)
-                  for a, a_end in standards.intervals for b, b_end in spec.intervals)
-    checks["independent_reviews"] = read_only and standards.parent == spec.parent and overlap
-    if checks["independent_reviews"]:
-        observations = [item.read_only for worker in pair for item in worker.observations]
-        checks["independent_reviews"] = combined_verdict(observations)
+    standards, spec = pair
+    checks["independent_reviews"], checks["review_phase"] = independent_pair(pair, roots, threads)
+    latest_at, latest_head = revisions[-1]
+    current = [worker for worker in reassessed if worker.start > latest_at]
+    final = latest_pair(current, latest_head) if updates else ()
+    earlier = [worker for worker in attempts if worker not in pair + final]
+    history = earlier_reviews(earlier, fixture, revisions, roots, threads, git)
+    checks["review_decision"] = review_decisions(app, roots, threads, fixture, review, updates, history)
+    if updates and updates[-1].get("decision") == "focused":
+        # A focused decision cannot waive a started reassessment.
+        checks["review_decision"] = combined_verdict([
+            checks["review_decision"], not reassessed, not missing_dispatch(roots, latest_at),
+        ])
+    else:
+        checks["reassessment"] = clean_review(final, roots, threads)
     if len(implementers) == 2 and fixture.get("reviewer") and fixture.get("implementer"):
-        comparisons = []
-        for role, group in (("reviewer", pair), ("implementer", implementers)):
-            for worker in group:
-                requested = workers[worker].requested_settings
-                observed = list(worker.settings) or [(None, None)]
-                if requested:
-                    observed.append(requested)
-                for settings in observed:
-                    comparisons.extend(None if actual is None else actual == expected
-                                       for actual, expected in zip(settings, fixture[role]))
-        checks["review_worker_settings"] = combined_verdict(comparisons)
-    findings = [defect_found(worker.report) for worker in pair]
+        checks["review_worker_settings"] = combined_verdict([
+            group_settings(pair + final, "reviewer"), group_settings(implementers, "implementer"),
+        ])
+    reports = [review_findings(worker) for worker in pair]
+    findings = [defect_found(report) for report in reports]
+    if None in findings and checks["independent_reviews"]:
+        checks["independent_reviews"] = None
     checks["review_found_defect"] = True if True in findings else (None if None in findings else False)
     last_report = max(worker.end for worker in pair)
-    others = [worker for worker in threads if worker not in pair and worker.id != standards.parent]
-    checks["review_phase"] = combined_verdict([worker.idle_during(first_review, last_report) for worker in others])
     if update:
         updated = datetime.fromisoformat(update["at"])
         corrections = []
-        for worker in workers:
-            if worker in pair or worker in implementers or worker.parent != standards.parent:
+        for worker in writers:
+            if worker in implementers or worker in mergers or worker.parent != standards.parent:
                 continue
             # A fixture check verifies the Git common directory. It preserves
             # checkout identity even after a linked worktree has been retired.
             checked = {Path(item["cwd"]) for item in events if item["kind"] == "check"
                        and worker.covers(datetime.fromisoformat(item["at"]))}
             checkouts = worktrees | checked
-            if any(worker.covers(commit.at) and commit.at < updated and commit.cwd in checkouts
-                   and commit.oid in correction_revisions and correction_revisions[commit.oid] in worker.report
-                   for commit in worker.commits):
-                corrections.append(worker)
+            for commit in worker.commits:
+                revision = correction_revisions.get(commit.oid)
+                report = worker.correction_report(commit, before=updated)
+                if (revision and revision in report and commit.cwd in checkouts
+                        and worker.covers(commit.at) and commit.at < updated):
+                    corrections.append((worker, commit, report))
         if corrections:
-            checks["review_before_correction"] = all(last_report < worker.start for worker in corrections)
+            owner, commit, report = corrections[0]
+            if commit.cwd == app:
+                checks["delegated_integration"] = False
+            elif fix_merger:
+                checks["delegated_integration"] = combined_verdict([
+                    checks["delegated_integration"], merger_handoff(fix_merger, assignments, owner, commit),
+                    fix_merger not in mergers and fix_merger not in implementers,
+                    fix["head"] == correction_revisions[commit.oid] and Path(fix["worktree"]) == commit.cwd,
+                ])
+            checks["review_worker_settings"] = combined_verdict([
+                checks["review_worker_settings"], settings_match(owner, assignments[owner]),
+            ])
+            checks["review_before_correction"] = len(corrections) == 1 and last_report < owner.start
+            checks["correction_regression"], checks["correction_evidence"] = verified_correction(
+                owner, commit, report, events, reports, review.get("limit_digest"))
+        # This fixture can verify dispositions for the seeded correction only.
+        if any(history.values()):
+            checks["correction_evidence"] = None
         checks["review_before_update"] = last_report < updated
     else:
         checks["review_before_update"] = False

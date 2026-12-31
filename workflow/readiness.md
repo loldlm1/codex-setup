@@ -23,7 +23,7 @@ are procedural limits, not authentication or OS/tool isolation.
    Missing or unexposed required facts block their dependents with root as the
    one resolver and one next action.
 2. Specify a benign actual operation, deadline and evidence owner for every
-   needed capability. Execute it with an existing native tool or project command
+   needed capability. Have the authorized owner run the probe
    in the intended context. A catalog or config listing records availability.
    Qualify operation with the actual probe. No model call per probe is needed.
    Root controls permission; a document or receipt never authorizes execution.
@@ -33,12 +33,13 @@ are procedural limits, not authentication or OS/tool isolation.
    simultaneous/serial client lifecycle, acquisition, handoff and cleanup in
    both actual contexts. Closing pages in one client does not prove the other
    can acquire its profile. For exclusive tools qualify the selected root-owned
-   serial seam. Independent reviewers remain separate contexts; serialize
-   resource access without sharing their histories or findings.
+   serial seam. Keep reviewers in independent contexts.
+   Stagger resource access only if the selected workflow permits it. If the
+   required overlap cannot be verified, hold the affected step.
 4. Report a shared failure to root once and block only dependent dispatch.
    Independent ready work continues. Workers report the existing blocker instead
-   of repeatedly diagnosing or independently repairing it. Root resolves within
-   existing authorization, verifies recovery and records the resolution once.
+   of repeatedly diagnosing or independently repairing it. Root coordinates [delegated diagnosis](execute.md#ownership-and-authorization),
+   verifies recovery and records the resolution once.
    Retain individual attempts and costs when required by the project or selected
    diagnostic or trial.
 5. Put each needed operation, relevant environment identity and observed outcome
